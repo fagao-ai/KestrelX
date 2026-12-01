@@ -17,7 +17,7 @@ def model(_request: dict) -> dict:
 
 def main() -> None:
     assert kestrel.__version__
-    assert kestrel.contract_version() == 1
+    assert kestrel.contract_version() == 2
     capabilities = set(kestrel.capabilities())
     assert {"openai_responses", "anthropic", "gemini"} <= capabilities
 
