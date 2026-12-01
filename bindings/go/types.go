@@ -63,8 +63,11 @@ func (m Message) Text() string {
 
 // Usage is token accounting.
 type Usage struct {
-	InputTokens  uint32 `json:"input_tokens"`
-	OutputTokens uint32 `json:"output_tokens"`
+	InputTokens           uint32 `json:"input_tokens"`
+	OutputTokens          uint32 `json:"output_tokens"`
+	CachedInputTokens     uint32 `json:"cached_input_tokens"`
+	CacheWriteInputTokens uint32 `json:"cache_write_input_tokens"`
+	ContextTokens         uint32 `json:"context_tokens"`
 }
 
 // ToolSpec describes a tool exposed to the model.

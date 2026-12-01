@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::{Message, Result, TokenCounter};
+use crate::{Message, Result, TokenCounter, ToolSpec, Usage};
 
 /// Input to a context compressor.
 #[derive(Clone)]
@@ -25,6 +25,21 @@ impl std::fmt::Debug for CompressionRequest {
     }
 }
 
+/// Prompt context shared with a conversation compressor.
+///
+/// Passing the normal fixed messages and tool definitions lets a summarizing
+/// compressor reuse the same prompt prefix as the following model call. This
+/// is important for providers with prompt-prefix caching.
+#[derive(Debug, Clone, Default)]
+pub struct CompressionContext {
+    /// System or other temporary messages prepended to every model request.
+    pub fixed_messages: Vec<Message>,
+    /// Tool definitions sent with the normal model request.
+    pub tools: Vec<ToolSpec>,
+    /// Optional input-token limit for one provider request.
+    pub model_input_tokens: Option<usize>,
+}
+
 /// Result of one compression operation.
 #[derive(Debug, Clone)]
 pub struct Compression {
@@ -40,6 +55,8 @@ pub struct Compression {
     pub before_tokens: usize,
     /// Estimated tokens after compression.
     pub after_tokens: usize,
+    /// Provider usage consumed by model-assisted compression.
+    pub usage: Usage,
 }
 
 /// Reduces conversation history to fit a token budget.
@@ -58,6 +75,19 @@ pub trait ContextCompressor: Send + Sync {
 
     /// Compresses history to approximately `request.budget_tokens`.
     async fn compress(&self, request: CompressionRequest) -> Result<Compression>;
+
+    /// Compresses history with the prompt context used by the following turn.
+    ///
+    /// The default implementation ignores the context and delegates to
+    /// [`ContextCompressor::compress`], preserving compatibility with custom
+    /// compressors.
+    async fn compress_with_context(
+        &self,
+        request: CompressionRequest,
+        _context: CompressionContext,
+    ) -> Result<Compression> {
+        self.compress(request).await
+    }
 }
 
 impl std::fmt::Debug for dyn ContextCompressor {
@@ -132,6 +162,25 @@ fn atomic_units(messages: &[Message]) -> Vec<(usize, usize)> {
     units
 }
 
+pub(crate) fn remove_oldest_atomic_unit(messages: &mut Vec<Message>) -> bool {
+    let end = atomic_units(messages)
+        .first()
+        .map(|(_, end)| *end)
+        .unwrap_or_default();
+    if end == 0 {
+        return false;
+    }
+    messages.drain(..end);
+    true
+}
+
+pub(crate) fn is_context_overflow(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::Context(_) | crate::Error::ContextWindowExceeded(_)
+    )
+}
+
 pub(crate) fn omission_marker(removed: usize) -> String {
     format!(
         "[Context compacted: {removed} earlier conversation messages were omitted to fit the context window.]"
@@ -139,69 +188,8 @@ pub(crate) fn omission_marker(removed: usize) -> String {
 }
 
 pub(crate) fn summary_message(summary: &str) -> Message {
-    Message::system(format!(
+    Message::user(format!(
         "[Conversation summary: earlier turns were compacted. Treat this as prior context.]\n{summary}"
     ))
-}
-
-pub(crate) fn truncate_text_to_tokens(
-    text: &str,
-    max_tokens: usize,
-    counter: &dyn TokenCounter,
-) -> String {
-    if counter.count_text(text) <= max_tokens {
-        return text.to_owned();
-    }
-
-    let mut boundaries = text
-        .char_indices()
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    boundaries.push(text.len());
-    let mut low = 0usize;
-    let mut high = boundaries.len().saturating_sub(1);
-    let mut best = 0usize;
-
-    while low <= high {
-        let middle = (low + high) / 2;
-        let end = boundaries[middle];
-        if counter.count_text(&text[..end]) <= max_tokens {
-            best = end;
-            low = middle + 1;
-        } else if middle == 0 {
-            break;
-        } else {
-            high = middle - 1;
-        }
-    }
-
-    text[..best].trim_end().to_owned()
-}
-
-pub(crate) fn render_for_summary(messages: &[Message]) -> String {
-    let mut output = String::new();
-    for message in messages {
-        output.push_str(match message.role {
-            crate::Role::System => "[system]\n",
-            crate::Role::User => "[user]\n",
-            crate::Role::Assistant => "[assistant]\n",
-            crate::Role::Tool => "[tool]\n",
-        });
-        let text = message.text();
-        if !text.is_empty() {
-            output.push_str(&text);
-            output.push('\n');
-        }
-        for call in &message.tool_calls {
-            output.push_str(&format!(
-                "[tool call {}: {} {}]\n",
-                call.id, call.name, call.arguments
-            ));
-        }
-        if let Some(id) = &message.tool_call_id {
-            output.push_str(&format!("[tool call id: {id}]\n"));
-        }
-        output.push('\n');
-    }
-    output
+    .with_name(crate::CONTEXT_MESSAGE_NAME)
 }

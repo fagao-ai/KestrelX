@@ -10,10 +10,59 @@ use crate::{Error, Result};
 
 pub(crate) fn provider_http_error(status: StatusCode, body: &[u8]) -> Error {
     let body = String::from_utf8_lossy(body);
-    Error::Provider {
-        status: status.as_u16(),
-        message: provider_error_message(&body).unwrap_or_else(|| truncate(&body, 2_000)),
+    let message = provider_error_message(&body).unwrap_or_else(|| truncate(&body, 2_000));
+    if matches!(
+        status,
+        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY
+    ) && is_context_overflow_message(&message)
+    {
+        Error::ContextWindowExceeded(message)
+    } else {
+        Error::Provider {
+            status: status.as_u16(),
+            message,
+        }
     }
+}
+
+pub(crate) fn model_error(message: impl Into<String>) -> Error {
+    let message = message.into();
+    if is_context_overflow_message(&message) {
+        Error::ContextWindowExceeded(message)
+    } else {
+        Error::Model(message)
+    }
+}
+
+pub(crate) fn is_context_overflow_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    if [
+        "rate limit",
+        "rate_limit",
+        "per minute",
+        "too many requests",
+        "quota",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
+    {
+        return false;
+    }
+    [
+        "context length",
+        "context window",
+        "context limit",
+        "context_length_exceeded",
+        "maximum context",
+        "prompt is too long",
+        "input is too long",
+        "too many tokens",
+        "token count exceeds",
+        "request too large",
+        "exceeds the maximum",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 fn provider_error_message(body: &str) -> Option<String> {
@@ -233,6 +282,26 @@ mod tests {
                 .to_string()
                 .contains("invalid_request_error: bad model")
         );
+    }
+
+    #[test]
+    fn classifies_context_window_errors() {
+        let body = br#"{"error":{"code":"context_length_exceeded","message":"too many tokens"}}"#;
+        let error = provider_http_error(StatusCode::BAD_REQUEST, body);
+        assert!(matches!(error, Error::ContextWindowExceeded(_)));
+
+        let error = model_error("prompt is too long: 205000 tokens");
+        assert!(matches!(error, Error::ContextWindowExceeded(_)));
+
+        let error = model_error("invalid API key");
+        assert!(matches!(error, Error::Model(_)));
+
+        let error = model_error("too many tokens per minute");
+        assert!(matches!(error, Error::Model(_)));
+
+        let body = br#"{"error":{"code":"rate_limit","message":"too many tokens per minute"}}"#;
+        let error = provider_http_error(StatusCode::TOO_MANY_REQUESTS, body);
+        assert!(matches!(error, Error::Provider { status: 429, .. }));
     }
 
     #[test]

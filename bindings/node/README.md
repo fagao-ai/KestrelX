@@ -21,7 +21,7 @@ const { createAgent } = require('./index.js');
 
 const agent = createAgent(
   {
-    schema_version: 1,
+    schema_version: 2,
     system_prompt: 'Be concise.',
     streaming: true,
     provider: { kind: 'openai_chat', model: 'gpt-4.1-mini' },

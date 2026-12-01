@@ -14,7 +14,7 @@ const {
 } = require('./index.js');
 
 test('contract version and capabilities', () => {
-  assert.equal(contractVersion(), 1);
+  assert.equal(contractVersion(), 2);
   assert.ok(capabilities().includes('streaming'));
   assert.ok(capabilities().includes('session_store'));
   assert.ok(capabilities().includes('memory_store'));

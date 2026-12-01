@@ -1,6 +1,9 @@
 export interface Usage {
   input_tokens: number;
   output_tokens: number;
+  cached_input_tokens?: number;
+  cache_write_input_tokens?: number;
+  context_tokens?: number;
 }
 
 export interface ContentPart {

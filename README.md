@@ -187,25 +187,58 @@ let output = agent.run_with("work", options).await?;
 
 ### 上下文压缩
 
-提供两种内置策略：
+默认压缩策略只使用 provider 返回的实测 `context_tokens`，本地不估算触发阈值。
+provider 适配层会统一不同 API 的 token 口径，记录本次响应完成后的实际上下文大小。
 
-- `SlidingWindowCompressor`：确定性保留最近的消息组，无额外模型调用。
-- `SummarizingCompressor`：用模型总结旧历史，失败时可回退到滑动窗口。
+触发阈值：
 
-压缩以原子消息组为单位，不会拆开 assistant tool call 和对应 tool result。有效预算取
-显式 `context_window` / `Model::context_window()` 与 compressor 预算中的较小值。
+```text
+min(context_window * 85%, context_window - max_output_tokens)
+```
+
+未配置 `max_output_tokens` 时，第二项使用 `reserve_output_tokens`。
+如果模型和配置都没有声明 `context_window`，不会主动触发压缩，只保留 provider
+返回上下文超限后的强制压缩兜底。
+
+达到阈值后，在下一个安全模型调用点压缩。压缩请求复用原 system prompt、工具定义和完整
+历史，再追加 checkpoint 指令。压缩后保留最近 `keep_recent_exchanges` 个完整用户
+exchange，不会拆分 assistant tool call 和 tool result。
+
+摘要不会二次截断，也不设置固定 `max_tokens`。只有正常停止、assistant role 且文本非空
+的响应会被接受。压缩完成后历史变为“稳定的 user checkpoint + 最近 exchange”，后续
+轮次只追加。
+
+provider 硬性返回上下文超限时：
+
+1. 普通模型请求超限：先压缩再重试；
+2. 摘要请求超限：丢弃最旧的摘要输入 exchange 后重试；
+3. 压缩后的请求仍超限：保留 exchange 数逐次减到 0；
+4. 减到 0 仍超限时返回错误，不静默丢弃 summary。
+
+压缩会改变上下文内容，但不会改变 `session_id`。压缩用量会计入 `AgentOutput.usage`
+和 `ContextCompressed` 事件。
+内置 checkpoint 带有 `kestrel_context` 名称，可通过 `Message::is_context_marker()`
+识别，避免业务层误当成真实用户输入。
 
 ```rust
-let compressor = Arc::new(SlidingWindowCompressor::new(80_000));
 let agent = Agent::builder(model)
     .context_window(128_000)
     .reserve_output_tokens(8_000)
-    .compressor(compressor)
+    .max_output_tokens(8_000)
+    .compact_threshold_percent(85)
+    .keep_recent_exchanges(2)
     .build()?;
 ```
 
-可以注入自定义 `TokenCounter` 以适配目标模型的 tokenizer。默认实现对英文按
-4 chars/token、非 ASCII 字符按 1 token 估算。
+显式安装 `.compressor(...)` 会使用旧的自定义 compressor 路径，并绕过 measured
+自动压缩。`SlidingWindowCompressor`、`SummarizingCompressor` 和 `TokenCounter`
+仍保留给需要自定义策略的调用方。
+自定义 `Model` 实现应在 `Usage.context_tokens` 中返回 provider 归一化后的上下文大小；
+缺失时不会主动触发压缩，但仍会在 provider 返回上下文超限时走强制压缩兜底。
+
+OpenAI 和 Gemini 的前缀缓存由服务端自动管理，Kestrel 不注入 provider 专属缓存字段。
+Anthropic 的显式缓存需要 `cache_control` 断点，目前默认不自动开启；核心仍通过复用稳定
+前缀来提高这类自动缓存的命中率。
 
 ### 会话与记忆
 
@@ -352,6 +385,13 @@ span 只记录 `run_id`、`session_id`、turn、模型名、工具名、token �
 
 `tool.call` 还会记录 `timeout_ms`、`timed_out`、`truncated` 和 `output_chars`，
 便于定位慢工具和异常大的输出。
+
+`Usage` 额外提供 `cached_input_tokens`、`cache_write_input_tokens` 和
+`context_tokens`。前两者来自 provider 的缓存字段，用于观察缓存复用情况，不额外计入
+`total()`；`context_tokens` 是 provider 归一化后的当前上下文实测大小，用于触发压缩。
+`ContextCompressed` 事件还包含触发原因、最终保留 exchange 数和摘要输入是否被裁剪；
+其 `usage` 字段表示本次压缩消耗的模型 token；`model.call` span 也带有缓存字段，并可用
+`purpose = "context_compression"` 区分摘要调用。
 
 ### 流式输出
 
@@ -503,11 +543,14 @@ cargo build -p kestrel-ffi --release
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "system_prompt": "You are a concise assistant.",
   "session_id": "user-42",
   "max_turns": 8,
   "streaming": true,
+  "auto_compact": true,
+  "compact_threshold_percent": 85,
+  "keep_recent_exchanges": 2,
   "tool_timeout_ms": 30000,
   "max_tool_output_chars": 20000,
   "tool_concurrency": "serial",
@@ -522,7 +565,6 @@ cargo build -p kestrel-ffi --release
     ],
     "write_category": { "name": "project", "owner_id": "kestrel" }
   },
-  "compression": { "kind": "sliding", "max_tokens": 80000 },
   "skills": { "paths": ["./skills"], "max_depth": 4 },
   "mcp_servers": [
     {

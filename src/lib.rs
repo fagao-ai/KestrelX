@@ -69,20 +69,23 @@ pub use agent::{
     Agent, AgentBuilder, AgentConfig, AgentOutput, AgentTemplate, ResumeOptions, RunOptions,
 };
 pub use context::{
-    Compression, CompressionRequest, ContextCompressor, HeuristicTokenCounter,
+    Compression, CompressionContext, CompressionRequest, ContextCompressor, HeuristicTokenCounter,
     SlidingWindowCompressor, SummarizingCompressor, TokenCounter,
 };
 pub use error::{Error, Result};
-pub use event::{AgentEvent, AgentEventKind, EventSink, event_channel};
+pub use event::{AgentEvent, AgentEventKind, CompactionTrigger, EventSink, event_channel};
 pub use memory::{
     InMemoryMemory, Memory, MemoryCategory, MemoryEntry, MemoryOptions, MemoryQuery, RecallTool,
     RememberTool, memory_tools, memory_tools_with_options,
 };
-pub use message::{ContentPart, FinishReason, Message, Role, ToolCall, Usage};
+pub use message::{
+    CONTEXT_MESSAGE_NAME, ContentPart, FinishReason, Message, Role, ToolCall, Usage,
+};
 pub use model::{Model, ModelDelta, ModelRequest, ModelResponse, ToolChoice};
 pub use provider_config::{ProviderConfig, ProviderKind};
 pub use session::{
-    InMemorySessionStore, RunCheckpoint, RunPhase, SESSION_SCHEMA_VERSION, Session, SessionStore,
+    InMemorySessionStore, MeasuredContext, PendingCompaction, RunCheckpoint, RunPhase,
+    SESSION_SCHEMA_VERSION, Session, SessionStore,
 };
 pub use tool::{
     Tool, ToolConcurrency, ToolContext, ToolOutput, ToolRegistry, ToolSpec, function_tool,

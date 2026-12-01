@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "system_prompt": "Be useful.",
   "prompt_sections": ["Prefer short answers."],
   "session_id": "contract-full",
@@ -9,6 +9,9 @@
   "context_window": 128000,
   "reserve_output_tokens": 4096,
   "streaming": true,
+  "auto_compact": true,
+  "compact_threshold_percent": 85,
+  "keep_recent_exchanges": 2,
   "fail_on_tool_error": false,
   "tool_choice": "auto",
   "tool_timeout_ms": 30000,

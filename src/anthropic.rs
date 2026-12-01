@@ -14,7 +14,7 @@ use crate::{
     ContentPart, Error, FinishReason, Message, Model, ModelDelta, ModelRequest, ModelResponse,
     Result, Role, ToolSpec, Usage,
     provider::{
-        build_http_client, ensure_success, insert_extra_headers, json_response,
+        build_http_client, ensure_success, insert_extra_headers, json_response, model_error,
         object_tool_arguments, parse_data_url, read_sse, resolve_versioned_endpoint,
         validate_provider_config,
     },
@@ -441,6 +441,42 @@ fn parse_usage(usage: Option<&Value>) -> Usage {
             .get("output_tokens")
             .and_then(Value::as_u64)
             .unwrap_or_default() as u32,
+        cached_input_tokens: usage
+            .get("cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or_default() as u32,
+        cache_write_input_tokens: usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or_default() as u32,
+        context_tokens: usage
+            .get("input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+            .saturating_add(
+                usage
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default(),
+            )
+            .saturating_add(
+                usage
+                    .get("cache_read_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default(),
+            )
+            .saturating_add(
+                usage
+                    .get("cache_creation_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default(),
+            ) as u32,
+    }
+}
+
+fn update_token(usage: &Value, field: &str, target: &mut u32) {
+    if let Some(tokens) = usage.get(field).and_then(Value::as_u64) {
+        *target = tokens as u32;
     }
 }
 
@@ -452,6 +488,8 @@ struct AnthropicStream {
     stop_reason: Option<String>,
     input_tokens: u32,
     output_tokens: u32,
+    cached_input_tokens: u32,
+    cache_write_input_tokens: u32,
     model: Option<String>,
     stopped: bool,
 }
@@ -470,14 +508,11 @@ impl AnthropicStream {
                         .get("model")
                         .and_then(Value::as_str)
                         .map(ToOwned::to_owned);
-                    self.input_tokens = message
-                        .pointer("/usage/input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or_default() as u32;
-                    self.output_tokens = message
-                        .pointer("/usage/output_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or_default() as u32;
+                    let usage = parse_usage(message.get("usage"));
+                    self.input_tokens = usage.input_tokens;
+                    self.output_tokens = usage.output_tokens;
+                    self.cached_input_tokens = usage.cached_input_tokens;
+                    self.cache_write_input_tokens = usage.cache_write_input_tokens;
                 }
             }
             Some("content_block_start") => {
@@ -575,14 +610,19 @@ impl AnthropicStream {
                 if let Some(reason) = value.pointer("/delta/stop_reason").and_then(Value::as_str) {
                     self.stop_reason = Some(reason.to_owned());
                 }
-                if let Some(tokens) = value.pointer("/usage/input_tokens").and_then(Value::as_u64) {
-                    self.input_tokens = tokens as u32;
-                }
-                if let Some(tokens) = value
-                    .pointer("/usage/output_tokens")
-                    .and_then(Value::as_u64)
-                {
-                    self.output_tokens = tokens as u32;
+                if let Some(usage) = value.get("usage") {
+                    update_token(usage, "input_tokens", &mut self.input_tokens);
+                    update_token(usage, "output_tokens", &mut self.output_tokens);
+                    update_token(
+                        usage,
+                        "cache_read_input_tokens",
+                        &mut self.cached_input_tokens,
+                    );
+                    update_token(
+                        usage,
+                        "cache_creation_input_tokens",
+                        &mut self.cache_write_input_tokens,
+                    );
                 }
             }
             Some("message_stop") => {
@@ -595,7 +635,7 @@ impl AnthropicStream {
                     .and_then(Value::as_str)
                     .or_else(|| value.pointer("/error/type").and_then(Value::as_str))
                     .unwrap_or("Anthropic stream failed");
-                return Err(Error::Model(message.to_owned()));
+                return Err(model_error(message));
             }
             _ => {}
         }
@@ -632,6 +672,13 @@ impl AnthropicStream {
             usage: Usage {
                 input_tokens: self.input_tokens,
                 output_tokens: self.output_tokens,
+                cached_input_tokens: self.cached_input_tokens,
+                cache_write_input_tokens: self.cache_write_input_tokens,
+                context_tokens: self
+                    .input_tokens
+                    .saturating_add(self.output_tokens)
+                    .saturating_add(self.cached_input_tokens)
+                    .saturating_add(self.cache_write_input_tokens),
             },
             model: Some(self.model.unwrap_or_else(|| fallback_model.to_owned())),
             raw: None,

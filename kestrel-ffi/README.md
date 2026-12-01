@@ -54,7 +54,7 @@ also be freed with `kestrel_string_free`.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "system_prompt": "You are a concise assistant.",
   "prompt_sections": ["Prefer short answers."],
   "session_id": "user-42",
@@ -64,6 +64,9 @@ also be freed with `kestrel_string_free`.
   "context_window": 128000,
   "reserve_output_tokens": 4096,
   "streaming": true,
+  "auto_compact": true,
+  "compact_threshold_percent": 85,
+  "keep_recent_exchanges": 2,
   "fail_on_tool_error": false,
   "tool_choice": "auto",
   "todo": true,

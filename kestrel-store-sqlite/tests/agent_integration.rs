@@ -22,6 +22,7 @@ impl Model for StaticModel {
             usage: Usage {
                 input_tokens: 3,
                 output_tokens: 2,
+                ..Default::default()
             },
             model: Some("static".to_owned()),
             raw: None,

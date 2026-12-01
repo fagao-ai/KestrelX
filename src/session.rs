@@ -8,13 +8,39 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::RwLock;
 
-use crate::{Error, Message, Result, Usage, util::now_ms};
+use crate::{CompactionTrigger, Error, Message, Result, Usage, util::now_ms};
 
 /// Current serialized session schema.
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
 
 fn default_schema_version() -> u32 {
     SESSION_SCHEMA_VERSION
+}
+
+/// Provider-measured context size from the latest completed model response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasuredContext {
+    /// Normalized context tokens reported by the provider.
+    pub tokens: u32,
+    /// Model that produced this measurement.
+    pub model: String,
+}
+
+/// Summary produced before a compacted model call completed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PendingCompaction {
+    /// Generated checkpoint summary.
+    pub summary: String,
+    /// Usage consumed to generate it.
+    pub usage: Usage,
+    /// Number of user exchanges covered by the summary.
+    pub covered_exchanges: usize,
+    /// Whether older summary input had to be omitted.
+    pub summary_trimmed: bool,
+    /// Why compaction was triggered.
+    pub trigger: CompactionTrigger,
+    /// Measured context before compaction, when available.
+    pub before_tokens: usize,
 }
 
 /// A persistent conversation.
@@ -43,6 +69,12 @@ pub struct Session {
     /// Durable state for an interrupted run, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run: Option<RunCheckpoint>,
+    /// Latest provider-measured context size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_context: Option<MeasuredContext>,
+    /// Summary waiting for the compacted model call to complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_compaction: Option<PendingCompaction>,
 }
 
 impl Session {
@@ -63,6 +95,8 @@ impl Session {
             updated_at_ms: timestamp,
             revision: 0,
             active_run: None,
+            measured_context: None,
+            pending_compaction: None,
         }
     }
 
@@ -83,7 +117,7 @@ impl Session {
         self.messages
             .iter()
             .rev()
-            .find(|message| message.role == crate::Role::User)
+            .find(|message| message.role == crate::Role::User && !message.is_context_marker())
             .map(Message::text)
     }
 }
@@ -271,6 +305,7 @@ mod tests {
         assert_eq!(session.schema_version, SESSION_SCHEMA_VERSION);
         assert_eq!(session.revision, 0);
         assert!(session.active_run.is_none());
+        assert!(session.measured_context.is_none());
     }
 
     #[test]
@@ -289,6 +324,54 @@ mod tests {
         let decoded: RunCheckpoint = serde_json::from_value(encoded).unwrap();
         assert!(decoded.tool_started());
         assert_eq!(decoded.pending_tool_call().unwrap().id, "call-1");
+    }
+
+    #[test]
+    fn ignores_context_markers_in_last_user_text() {
+        let mut session = Session::new();
+        session.push(Message::user("real question"));
+        session.push(Message::user("synthetic checkpoint").with_name(crate::CONTEXT_MESSAGE_NAME));
+        assert_eq!(session.last_user_text().as_deref(), Some("real question"));
+
+        let mut marker_only = Session::new();
+        marker_only
+            .push(Message::user("synthetic checkpoint").with_name(crate::CONTEXT_MESSAGE_NAME));
+        assert!(marker_only.last_user_text().is_none());
+    }
+
+    #[test]
+    fn round_trips_measured_context() {
+        let mut session = Session::new();
+        session.measured_context = Some(MeasuredContext {
+            tokens: 123_456,
+            model: "model-a".to_owned(),
+        });
+        let encoded = serde_json::to_value(&session).unwrap();
+        let decoded: Session = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.measured_context.unwrap().tokens, 123_456);
+    }
+
+    #[test]
+    fn round_trips_pending_compaction() {
+        let mut session = Session::new();
+        session.pending_compaction = Some(PendingCompaction {
+            summary: "checkpoint".to_owned(),
+            usage: Usage {
+                input_tokens: 20,
+                output_tokens: 5,
+                context_tokens: 25,
+                ..Default::default()
+            },
+            covered_exchanges: 3,
+            summary_trimmed: true,
+            trigger: CompactionTrigger::ProviderOverflow,
+            before_tokens: 900,
+        });
+        let encoded = serde_json::to_value(&session).unwrap();
+        let decoded: Session = serde_json::from_value(encoded).unwrap();
+        let pending = decoded.pending_compaction.unwrap();
+        assert_eq!(pending.covered_exchanges, 3);
+        assert_eq!(pending.trigger, CompactionTrigger::ProviderOverflow);
     }
 
     #[tokio::test]

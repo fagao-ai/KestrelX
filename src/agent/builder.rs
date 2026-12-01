@@ -137,6 +137,24 @@ impl AgentBuilder {
         self
     }
 
+    /// Enables or disables measured-context automatic compaction.
+    pub fn auto_compact(mut self, enabled: bool) -> Self {
+        self.config.auto_compact = enabled;
+        self
+    }
+
+    /// Sets the context-window percentage that triggers compaction.
+    pub fn compact_threshold_percent(mut self, percent: u8) -> Self {
+        self.config.compact_threshold_percent = percent;
+        self
+    }
+
+    /// Sets how many newest user exchanges are retained after compaction.
+    pub fn keep_recent_exchanges(mut self, exchanges: usize) -> Self {
+        self.config.keep_recent_exchanges = exchanges;
+        self
+    }
+
     /// Sets a per-tool execution timeout in milliseconds.
     pub fn tool_timeout_ms(mut self, timeout_ms: Option<u64>) -> Self {
         self.config.tool_timeout_ms = timeout_ms;
@@ -174,7 +192,9 @@ impl AgentBuilder {
         self
     }
 
-    /// Installs a context compressor.
+    /// Installs a legacy estimate-driven context compressor.
+    ///
+    /// Installing one bypasses the default provider-measured compaction path.
     pub fn compressor(mut self, compressor: Arc<dyn ContextCompressor>) -> Self {
         self.compressor = Some(compressor);
         self
@@ -228,10 +248,24 @@ impl AgentBuilder {
                     "reserve_output_tokens must be smaller than context_window".to_owned(),
                 ));
             }
+            if self
+                .config
+                .max_output_tokens
+                .is_some_and(|tokens| tokens as usize >= window)
+            {
+                return Err(crate::Error::Configuration(
+                    "max_output_tokens must be smaller than context_window".to_owned(),
+                ));
+            }
         }
         if self.config.max_output_tokens == Some(0) {
             return Err(crate::Error::Configuration(
                 "max_output_tokens must be greater than zero".to_owned(),
+            ));
+        }
+        if !(1..=100).contains(&self.config.compact_threshold_percent) {
+            return Err(crate::Error::Configuration(
+                "compact_threshold_percent must be between 1 and 100".to_owned(),
             ));
         }
         if self.config.tool_timeout_ms == Some(0) {

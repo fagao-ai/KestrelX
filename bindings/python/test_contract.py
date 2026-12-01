@@ -11,7 +11,7 @@ import kestrelx as kestrel
 
 class ContractTests(unittest.TestCase):
     def test_version_and_capabilities(self) -> None:
-        self.assertEqual(kestrel.contract_version(), 1)
+        self.assertEqual(kestrel.contract_version(), 2)
         capabilities = kestrel.capabilities()
         self.assertIn("streaming", capabilities)
         self.assertIn("mcp_http", capabilities)

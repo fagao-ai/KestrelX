@@ -1,3 +1,5 @@
+#![cfg(any(feature = "anthropic", feature = "gemini", feature = "openai"))]
+
 use std::{collections::BTreeMap, time::Duration};
 
 use serde_json::{Value, json};
@@ -137,7 +139,11 @@ mod openai {
                 "message": {"content": "hello from openai"},
                 "finish_reason": "stop"
             }],
-            "usage": {"prompt_tokens": 3, "completion_tokens": 2}
+            "usage": {
+                "prompt_tokens": 3,
+                "completion_tokens": 2,
+                "prompt_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 1}
+            }
         })))
         .await;
         let provider = OpenAiCompatible::builder("test-model")
@@ -149,6 +155,9 @@ mod openai {
         let response = provider.complete(request()).await.unwrap();
         assert_eq!(response.message.text(), "hello from openai");
         assert_eq!(response.usage.total(), 5);
+        assert_eq!(response.usage.cached_input_tokens, 2);
+        assert_eq!(response.usage.cache_write_input_tokens, 1);
+        assert_eq!(response.usage.context_tokens, 5);
 
         let request = captured(captured_request).await;
         assert_eq!(request.method, "POST");
@@ -214,7 +223,11 @@ mod openai_responses {
                 "type": "message",
                 "content": [{"type": "output_text", "text": "hello from responses"}]
             }],
-            "usage": {"input_tokens": 3, "output_tokens": 2}
+            "usage": {
+                "input_tokens": 3,
+                "output_tokens": 2,
+                "input_tokens_details": {"cached_tokens": 2, "cache_write_tokens": 1}
+            }
         })))
         .await;
         let provider = OpenAiResponses::builder("test-model")
@@ -226,6 +239,9 @@ mod openai_responses {
         let response = provider.complete(request()).await.unwrap();
         assert_eq!(response.message.text(), "hello from responses");
         assert_eq!(response.usage.total(), 5);
+        assert_eq!(response.usage.cached_input_tokens, 2);
+        assert_eq!(response.usage.cache_write_input_tokens, 1);
+        assert_eq!(response.usage.context_tokens, 5);
 
         let request = captured(captured_request).await;
         assert_eq!(request.path, "/v1/responses");
@@ -285,7 +301,12 @@ mod anthropic {
             "model": "test-model",
             "content": [{"type": "text", "text": "hello from claude"}],
             "stop_reason": "end_turn",
-            "usage": {"input_tokens": 3, "output_tokens": 2}
+            "usage": {
+                "input_tokens": 3,
+                "output_tokens": 2,
+                "cache_read_input_tokens": 1,
+                "cache_creation_input_tokens": 2
+            }
         })))
         .await;
         let provider = Anthropic::builder("test-model")
@@ -297,6 +318,9 @@ mod anthropic {
         let response = provider.complete(request()).await.unwrap();
         assert_eq!(response.message.text(), "hello from claude");
         assert_eq!(response.usage.total(), 5);
+        assert_eq!(response.usage.cached_input_tokens, 1);
+        assert_eq!(response.usage.cache_write_input_tokens, 2);
+        assert_eq!(response.usage.context_tokens, 8);
 
         let request = captured(captured_request).await;
         assert_eq!(request.path, "/v1/messages");
@@ -311,7 +335,14 @@ mod anthropic {
         let (base_url, captured_request) = serve(MockResponse::sse([
             json!({
                 "type": "message_start",
-                "message": {"model": "test-model", "usage": {"input_tokens": 3}}
+                "message": {
+                    "model": "test-model",
+                    "usage": {
+                        "input_tokens": 3,
+                        "cache_read_input_tokens": 1,
+                        "cache_creation_input_tokens": 2
+                    }
+                }
             }),
             json!({
                 "type": "content_block_start",
@@ -352,6 +383,9 @@ mod anthropic {
             .unwrap();
         assert_eq!(response.message.text(), "hello");
         assert_eq!(*text.lock().unwrap(), "hello");
+        assert_eq!(response.usage.cached_input_tokens, 1);
+        assert_eq!(response.usage.cache_write_input_tokens, 2);
+        assert_eq!(response.usage.context_tokens, 8);
 
         let request = captured(captured_request).await;
         assert_eq!(request.path, "/v1/messages");
@@ -373,7 +407,11 @@ mod gemini {
                 "content": {"role": "model", "parts": [{"text": "hello from gemini"}]},
                 "finishReason": "STOP"
             }],
-            "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 2}
+            "usageMetadata": {
+                "promptTokenCount": 3,
+                "candidatesTokenCount": 2,
+                "cachedContentTokenCount": 1
+            }
         })))
         .await;
         let provider = Gemini::builder("test-model")
@@ -384,7 +422,10 @@ mod gemini {
 
         let response = provider.complete(request()).await.unwrap();
         assert_eq!(response.message.text(), "hello from gemini");
-        assert_eq!(response.usage.total(), 5);
+        assert_eq!(response.usage.input_tokens, 2);
+        assert_eq!(response.usage.total(), 4);
+        assert_eq!(response.usage.cached_input_tokens, 1);
+        assert_eq!(response.usage.context_tokens, 5);
 
         let request = captured(captured_request).await;
         assert_eq!(request.path, "/v1beta/models/test-model:generateContent");

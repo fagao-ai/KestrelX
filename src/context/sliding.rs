@@ -6,7 +6,7 @@ use crate::{
     Compression, CompressionRequest, ContextCompressor, Error, Message, Result, TokenCounter,
 };
 
-use super::compress::{omission_marker, split_to_budget};
+use super::compress::{omission_marker, remove_oldest_atomic_unit, split_to_budget};
 
 /// Keeps the newest atomic message groups that fit in the budget.
 ///
@@ -52,10 +52,11 @@ fn compress_with_counter(request: CompressionRequest) -> Result<Compression> {
             summarized: false,
             before_tokens,
             after_tokens: before_tokens,
+            usage: Default::default(),
         });
     }
 
-    let marker_reserve = 24.min(budget_tokens / 4);
+    let marker_reserve = 32.min(budget_tokens / 4);
     let split = split_to_budget(
         &messages,
         budget_tokens.saturating_sub(marker_reserve),
@@ -68,19 +69,33 @@ fn compress_with_counter(request: CompressionRequest) -> Result<Compression> {
         )));
     }
 
-    let marker = omission_marker(split.removed_messages);
-    let mut compacted = Vec::with_capacity(split.kept.len() + 1);
-    compacted.push(Message::system(marker.clone()));
-    compacted.extend(split.kept);
-    let after_tokens = token_counter.count_messages(&compacted);
+    let mut kept = split.kept;
+    let (marker, compacted, after_tokens) = loop {
+        let removed_messages = messages.len().saturating_sub(kept.len());
+        let marker = omission_marker(removed_messages);
+        let mut compacted = Vec::with_capacity(kept.len() + 1);
+        compacted.push(Message::user(marker.clone()).with_name(crate::CONTEXT_MESSAGE_NAME));
+        compacted.extend(kept.iter().cloned());
+        let after_tokens = token_counter.count_messages(&compacted);
+        if after_tokens <= budget_tokens {
+            break (marker, compacted, after_tokens);
+        }
+        if !remove_oldest_atomic_unit(&mut kept) {
+            return Err(Error::Context(format!(
+                "compaction marker and newest conversation group need {after_tokens} tokens, \
+                 but only {budget_tokens} are available"
+            )));
+        }
+    };
 
     Ok(Compression {
         messages: compacted,
-        removed_messages: split.removed_messages,
+        removed_messages: messages.len().saturating_sub(kept.len()),
         summary: Some(marker),
         summarized: false,
         before_tokens,
         after_tokens,
+        usage: Default::default(),
     })
 }
 

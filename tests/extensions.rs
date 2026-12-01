@@ -1,14 +1,19 @@
+#![cfg(any(feature = "subagent", feature = "todo"))]
+
 mod support;
 
 use std::sync::Arc;
 
+use kestrel::Agent;
+#[cfg(feature = "subagent")]
+use kestrel::SubAgentTool;
 #[cfg(feature = "todo")]
 use kestrel::TodoList;
-use kestrel::{Agent, SubAgentTool};
 use serde_json::json;
 use support::{ScriptedModel, call, text_response, tool_response};
 
 #[tokio::test]
+#[cfg(feature = "subagent")]
 async fn subagent_runs_with_isolated_conversation() {
     let model = Arc::new(ScriptedModel::new([
         tool_response(vec![call(

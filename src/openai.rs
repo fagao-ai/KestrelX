@@ -13,7 +13,7 @@ use crate::{
     Result, Role, ToolSpec, Usage,
     provider::{
         build_http_client, decode_tool_arguments, ensure_success, insert_extra_headers,
-        json_response, read_sse, resolve_endpoint, validate_provider_config,
+        json_response, model_error, read_sse, resolve_endpoint, validate_provider_config,
     },
 };
 
@@ -424,19 +424,68 @@ struct WireFunction {
     arguments: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct WireUsage {
     #[serde(default)]
     prompt_tokens: u32,
     #[serde(default)]
     completion_tokens: u32,
+    #[serde(default)]
+    prompt_tokens_details: Option<PromptTokensDetails>,
+    #[serde(default)]
+    cached_tokens: u32,
+    #[serde(default)]
+    prompt_cache_hit_tokens: u32,
+    #[serde(default)]
+    cache_read_input_tokens: u32,
+    #[serde(default)]
+    prompt_cache_write_tokens: u32,
+    #[serde(default)]
+    cache_creation_input_tokens: u32,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: u32,
+    #[serde(default)]
+    cache_write_tokens: u32,
 }
 
 impl From<WireUsage> for Usage {
     fn from(value: WireUsage) -> Self {
+        let cached_input_tokens = value
+            .prompt_tokens_details
+            .as_ref()
+            .map(|details| details.cached_tokens)
+            .filter(|tokens| *tokens > 0)
+            .unwrap_or_else(|| {
+                [value.cached_tokens, value.prompt_cache_hit_tokens]
+                    .into_iter()
+                    .chain(std::iter::once(value.cache_read_input_tokens))
+                    .find(|tokens| *tokens > 0)
+                    .unwrap_or_default()
+            });
+        let cache_write_input_tokens = value
+            .prompt_tokens_details
+            .as_ref()
+            .map(|details| details.cache_write_tokens)
+            .filter(|tokens| *tokens > 0)
+            .unwrap_or_else(|| {
+                [
+                    value.prompt_cache_write_tokens,
+                    value.cache_creation_input_tokens,
+                ]
+                .into_iter()
+                .find(|tokens| *tokens > 0)
+                .unwrap_or_default()
+            });
         Self {
             input_tokens: value.prompt_tokens,
             output_tokens: value.completion_tokens,
+            cached_input_tokens,
+            cache_write_input_tokens,
+            context_tokens: value.prompt_tokens.saturating_add(value.completion_tokens),
         }
     }
 }
@@ -454,7 +503,7 @@ impl StreamAccumulator {
     fn consume(&mut self, data: &str, on_delta: &(dyn Fn(ModelDelta) + Send + Sync)) -> Result<()> {
         let value: Value = serde_json::from_str(data)?;
         if let Some(error) = value.get("error") {
-            return Err(Error::Model(format!("stream error: {error}")));
+            return Err(model_error(format!("stream error: {error}")));
         }
         let chunk: StreamChunk = serde_json::from_value(value)?;
         if let Some(model) = chunk.model {
@@ -683,6 +732,33 @@ mod tests {
             parse_finish_reason(choice.finish_reason.as_deref()),
             FinishReason::ToolCalls
         );
+    }
+
+    #[test]
+    fn parses_openai_compatible_cache_usage_fields() {
+        let usage: WireUsage = serde_json::from_value(json!({
+            "prompt_tokens": 10,
+            "completion_tokens": 4,
+            "prompt_cache_hit_tokens": 6,
+            "prompt_cache_write_tokens": 3
+        }))
+        .unwrap();
+        let usage: Usage = usage.into();
+        assert_eq!(usage.cached_input_tokens, 6);
+        assert_eq!(usage.cache_write_input_tokens, 3);
+
+        let usage: WireUsage = serde_json::from_value(json!({
+            "prompt_tokens": 10,
+            "completion_tokens": 4,
+            "prompt_tokens_details": {
+                "cached_tokens": 8,
+                "cache_write_tokens": 2
+            }
+        }))
+        .unwrap();
+        let usage: Usage = usage.into();
+        assert_eq!(usage.cached_input_tokens, 8);
+        assert_eq!(usage.cache_write_input_tokens, 2);
     }
 
     #[test]

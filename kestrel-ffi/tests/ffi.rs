@@ -245,6 +245,7 @@ fn callback_model_tool_events_and_session_round_trip() {
         usage: Usage {
             input_tokens: 5,
             output_tokens: 2,
+            ..Default::default()
         },
         model: Some("callback".to_owned()),
         raw: None,
@@ -255,6 +256,7 @@ fn callback_model_tool_events_and_session_round_trip() {
         usage: Usage {
             input_tokens: 7,
             output_tokens: 3,
+            ..Default::default()
         },
         model: Some("callback".to_owned()),
         raw: None,
@@ -1106,7 +1108,7 @@ fn builder_persists_sessions_and_long_term_memory() {
 
 #[test]
 fn exposes_versioned_contract_and_capabilities() {
-    assert_eq!(kestrel_contract_version(), 1);
+    assert_eq!(kestrel_contract_version(), 2);
     let mut error = ptr::null_mut();
     // SAFETY: error pointer is valid.
     let capabilities_ptr = unsafe { kestrel_capabilities_json(&mut error) };

@@ -5,7 +5,7 @@ use kestrel::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{Capability, CapabilitySet, ContractError, SCHEMA_VERSION};
+use crate::{Capability, CapabilitySet, ContractError, MIN_SCHEMA_VERSION, SCHEMA_VERSION};
 
 /// Versioned, binding-neutral agent configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,6 +31,12 @@ pub struct AgentConfig {
     pub reserve_output_tokens: usize,
     /// Request incremental model output.
     pub streaming: bool,
+    /// Enable measured-context automatic compaction.
+    pub auto_compact: bool,
+    /// Context-window percentage that triggers compaction.
+    pub compact_threshold_percent: u8,
+    /// Newest user exchanges retained after compaction.
+    pub keep_recent_exchanges: usize,
     /// Abort on recoverable tool errors.
     pub fail_on_tool_error: bool,
     /// Tool selection policy.
@@ -72,6 +78,9 @@ impl Default for AgentConfig {
             context_window: None,
             reserve_output_tokens: 4_096,
             streaming: true,
+            auto_compact: true,
+            compact_threshold_percent: 85,
+            keep_recent_exchanges: 2,
             fail_on_tool_error: false,
             tool_choice: None,
             tool_timeout_ms: None,
@@ -194,6 +203,9 @@ impl AgentConfig {
             context_window: self.context_window,
             reserve_output_tokens: self.reserve_output_tokens,
             streaming: self.streaming,
+            auto_compact: self.auto_compact,
+            compact_threshold_percent: self.compact_threshold_percent,
+            keep_recent_exchanges: self.keep_recent_exchanges,
             fail_on_tool_error: self.fail_on_tool_error,
             tool_timeout_ms: self.tool_timeout_ms,
             max_tool_output_chars: self.max_tool_output_chars,
@@ -253,7 +265,7 @@ impl AgentConfig {
     }
 
     fn validate_values(&self, has_custom_model: bool) -> Result<(), ContractError> {
-        if self.schema_version != SCHEMA_VERSION {
+        if !(MIN_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&self.schema_version) {
             return Err(ContractError::UnsupportedSchema {
                 found: self.schema_version,
                 expected: SCHEMA_VERSION,
@@ -271,9 +283,22 @@ impl AgentConfig {
                     "reserve_output_tokens must be smaller than context_window",
                 ));
             }
+            if self
+                .max_output_tokens
+                .is_some_and(|tokens| tokens as usize >= window)
+            {
+                return Err(invalid(
+                    "max_output_tokens must be smaller than context_window",
+                ));
+            }
         }
         if self.max_output_tokens == Some(0) {
             return Err(invalid("max_output_tokens must be greater than zero"));
+        }
+        if !(1..=100).contains(&self.compact_threshold_percent) {
+            return Err(invalid(
+                "compact_threshold_percent must be between 1 and 100",
+            ));
         }
         if self.tool_timeout_ms == Some(0) {
             return Err(invalid("tool_timeout_ms must be greater than zero"));
@@ -565,6 +590,9 @@ mod tests {
     #[test]
     fn parses_full_fixture() {
         let config = AgentConfig::parse_json(include_str!("../fixtures/full.json")).unwrap();
+        assert!(config.auto_compact);
+        assert_eq!(config.compact_threshold_percent, 85);
+        assert_eq!(config.keep_recent_exchanges, 2);
         config.validate(true, &all_capabilities()).unwrap();
         let required = config.required_capabilities(true);
         assert!(required.contains(Capability::CustomModel));

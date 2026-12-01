@@ -92,7 +92,7 @@ Contract helpers mirror the C ABI:
 ```python
 import kestrelx as kestrel
 
-kestrel.contract_version()          # 1
+kestrel.contract_version()          # 2
 kestrel.capabilities()              # capability names
 kestrel.validate_config(config, has_custom_model=True)
 ```

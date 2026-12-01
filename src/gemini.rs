@@ -14,8 +14,8 @@ use crate::{
     ContentPart, Error, FinishReason, Message, Model, ModelDelta, ModelRequest, ModelResponse,
     Result, Role, ToolSpec, Usage,
     provider::{
-        build_http_client, ensure_success, insert_extra_headers, json_response, parse_data_url,
-        read_sse, validate_provider_config,
+        build_http_client, ensure_success, insert_extra_headers, json_response, model_error,
+        parse_data_url, read_sse, validate_provider_config,
     },
 };
 
@@ -390,7 +390,7 @@ fn wire_tool_choice(choice: &crate::ToolChoice) -> Value {
 
 fn parse_response(raw: &Value) -> Result<ModelResponse> {
     if let Some(message) = gemini_error_message(raw) {
-        return Err(Error::Model(message));
+        return Err(model_error(message));
     }
     if let Some(reason) = raw
         .pointer("/promptFeedback/blockReason")
@@ -515,6 +515,9 @@ fn parse_usage(usage: Option<&Value>) -> Usage {
     Usage {
         input_tokens: prompt.saturating_sub(cached) as u32,
         output_tokens: candidates.saturating_add(thoughts) as u32,
+        cached_input_tokens: cached as u32,
+        cache_write_input_tokens: 0,
+        context_tokens: prompt.saturating_add(candidates).saturating_add(thoughts) as u32,
     }
 }
 
@@ -572,7 +575,7 @@ impl GeminiStream {
     ) -> Result<bool> {
         let value: Value = serde_json::from_str(data)?;
         if let Some(message) = gemini_error_message(&value) {
-            return Err(Error::Model(message));
+            return Err(model_error(message));
         }
         if let Some(reason) = value
             .pointer("/promptFeedback/blockReason")

@@ -36,6 +36,12 @@ pub struct AgentConfig {
     /// Request incremental model output. Models without native streaming still
     /// emit their final text as one delta.
     pub streaming: bool,
+    /// Enable measured-context automatic compaction.
+    pub auto_compact: bool,
+    /// Context-window usage percentage that triggers compaction.
+    pub compact_threshold_percent: u8,
+    /// Number of newest complete user exchanges retained after compaction.
+    pub keep_recent_exchanges: usize,
     /// Per-tool execution timeout.
     pub tool_timeout_ms: Option<u64>,
     /// Maximum characters retained from one tool output.
@@ -55,6 +61,9 @@ impl Default for AgentConfig {
             tool_choice: ToolChoice::Auto,
             fail_on_tool_error: false,
             streaming: true,
+            auto_compact: true,
+            compact_threshold_percent: 85,
+            keep_recent_exchanges: 2,
             tool_timeout_ms: None,
             max_tool_output_chars: None,
             tool_concurrency: ToolConcurrency::Serial,
@@ -150,7 +159,7 @@ pub struct AgentOutput {
     pub text: String,
     /// Number of model calls used.
     pub turns: usize,
-    /// Accumulated token usage.
+    /// Accumulated token usage; `context_tokens` is the latest measured context size.
     pub usage: Usage,
     /// Finish reason from the final model call.
     pub finish_reason: FinishReason,

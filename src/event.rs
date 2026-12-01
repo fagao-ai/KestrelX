@@ -1,7 +1,17 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::{FinishReason, ModelDelta, ToolCall, ToolOutput, Usage};
+
+/// Why context compaction was attempted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionTrigger {
+    /// The configured measured-context threshold was reached.
+    Proactive,
+    /// The provider rejected a request as exceeding its context window.
+    ProviderOverflow,
+}
 
 /// An observer for agent lifecycle events.
 ///
@@ -69,14 +79,22 @@ pub enum AgentEventKind {
     },
     /// Context was compacted before a model call.
     ContextCompressed {
-        /// Estimated input tokens before compaction.
+        /// Measured input context tokens before compaction when available.
         before_tokens: usize,
-        /// Estimated input tokens after compaction.
+        /// Measured context tokens after the retried model call, or zero when unavailable.
         after_tokens: usize,
         /// Number of original messages removed.
         removed_messages: usize,
         /// Whether a model-generated summary was inserted.
         summarized: bool,
+        /// Token usage consumed by model-assisted compression.
+        usage: Usage,
+        /// Source of the compaction attempt.
+        trigger: CompactionTrigger,
+        /// Number of complete user exchanges retained verbatim.
+        kept_exchanges: usize,
+        /// Whether older summary input had to be omitted before summarizing.
+        summary_trimmed: bool,
     },
     /// Memory entries were injected into the temporary prompt.
     MemoryRecalled {
@@ -135,5 +153,37 @@ mod tests {
         assert_eq!(value["sequence"], 3);
         assert_eq!(value["type"], "turn_started");
         assert_eq!(value["turn"], 2);
+    }
+
+    #[test]
+    fn serializes_compression_cache_usage() {
+        let event = AgentEvent {
+            run_id: "run-1".to_owned(),
+            session_id: "session-1".to_owned(),
+            sequence: 4,
+            kind: AgentEventKind::ContextCompressed {
+                before_tokens: 1_000,
+                after_tokens: 300,
+                removed_messages: 12,
+                summarized: true,
+                usage: Usage {
+                    input_tokens: 80,
+                    output_tokens: 20,
+                    cached_input_tokens: 64,
+                    cache_write_input_tokens: 8,
+                    context_tokens: 100,
+                },
+                trigger: CompactionTrigger::Proactive,
+                kept_exchanges: 2,
+                summary_trimmed: false,
+            },
+        };
+        let value = serde_json::to_value(event).unwrap();
+        assert_eq!(value["type"], "context_compressed");
+        assert_eq!(value["usage"]["cached_input_tokens"], 64);
+        assert_eq!(value["usage"]["cache_write_input_tokens"], 8);
+        assert_eq!(value["trigger"], "proactive");
+        assert_eq!(value["kept_exchanges"], 2);
+        assert_eq!(value["summary_trimmed"], false);
     }
 }

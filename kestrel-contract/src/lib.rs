@@ -17,4 +17,7 @@ pub use error::ContractError;
 pub use kestrel::{ProviderConfig, ProviderKind};
 
 /// Current configuration schema version.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// Oldest configuration schema still accepted by this binary.
+pub const MIN_SCHEMA_VERSION: u32 = 1;

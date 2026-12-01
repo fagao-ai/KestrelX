@@ -51,6 +51,10 @@ pub enum Error {
     #[error("context error: {0}")]
     Context(String),
 
+    /// The provider rejected a request because it exceeded its context window.
+    #[error("model context window exceeded: {0}")]
+    ContextWindowExceeded(String),
+
     /// A session could not be found.
     #[error("session `{0}` not found")]
     SessionNotFound(String),

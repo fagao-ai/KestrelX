@@ -12,7 +12,7 @@ use crate::{
     Result, Role, ToolSpec, Usage,
     provider::{
         build_http_client, decode_tool_arguments, ensure_success, insert_extra_headers,
-        json_response, read_sse, resolve_endpoint, validate_provider_config,
+        json_response, model_error, read_sse, resolve_endpoint, validate_provider_config,
     },
 };
 
@@ -70,7 +70,6 @@ impl OpenAiResponses {
             "input".to_owned(),
             Value::Array(wire_input(&request.messages)),
         );
-
         if !request.tools.is_empty() {
             body.insert(
                 "tools".to_owned(),
@@ -309,10 +308,10 @@ fn parse_response(raw: &Value) -> Result<ModelResponse> {
             .pointer("/error/message")
             .and_then(Value::as_str)
             .unwrap_or("OpenAI Responses request failed");
-        return Err(Error::Model(message.to_owned()));
+        return Err(model_error(message));
     }
     if let Some(message) = raw.pointer("/error/message").and_then(Value::as_str) {
-        return Err(Error::Model(message.to_owned()));
+        return Err(model_error(message));
     }
     let output = raw
         .get("output")
@@ -426,6 +425,28 @@ fn parse_usage(usage: Option<&Value>) -> Usage {
             .get("output_tokens")
             .and_then(Value::as_u64)
             .unwrap_or_default() as u32,
+        cached_input_tokens: usage
+            .pointer("/input_tokens_details/cached_tokens")
+            .or_else(|| usage.get("cached_tokens"))
+            .or_else(|| usage.get("prompt_cache_hit_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or_default() as u32,
+        cache_write_input_tokens: usage
+            .pointer("/input_tokens_details/cache_write_tokens")
+            .or_else(|| usage.get("cache_write_tokens"))
+            .or_else(|| usage.get("cache_creation_input_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or_default() as u32,
+        context_tokens: usage
+            .get("input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+            .saturating_add(
+                usage
+                    .get("output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default(),
+            ) as u32,
     }
 }
 
@@ -577,7 +598,7 @@ impl ResponsesStream {
                     .or_else(|| value.pointer("/error/message").and_then(Value::as_str))
                     .or_else(|| value.get("message").and_then(Value::as_str))
                     .unwrap_or("OpenAI Responses stream failed");
-                return Err(Error::Model(message.to_owned()));
+                return Err(model_error(message));
             }
             _ => {}
         }

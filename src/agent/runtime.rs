@@ -11,9 +11,13 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+use crate::context::{
+    SummaryResult, build_compacted_context, is_context_overflow, summarize_history,
+};
 use crate::{
-    Agent, AgentEvent, AgentEventKind, AgentOutput, CompressionRequest, Error, EventSink,
-    MemoryQuery, Message, ModelRequest, Result, Role, RunCheckpoint, RunPhase,
+    Agent, AgentEvent, AgentEventKind, AgentOutput, CompactionTrigger, CompressionContext,
+    CompressionRequest, Error, EventSink, MeasuredContext, MemoryQuery, Message, ModelRequest,
+    ModelResponse, PendingCompaction, Result, Role, RunCheckpoint, RunPhase,
     SESSION_SCHEMA_VERSION, ToolCall, ToolConcurrency, ToolContext, ToolOutput, Usage,
 };
 
@@ -197,13 +201,14 @@ impl Agent {
         let query = history
             .iter()
             .rev()
-            .find(|message| message.role == Role::User)
+            .find(|message| message.role == Role::User && !message.is_context_marker())
             .map(Message::text)
             .unwrap_or_default();
         let session_id = self.session_id().await;
         let memory_context = self.recall_memory(&query, cancellation, events).await?;
         let mut usage = checkpoint.usage;
         let run_id = checkpoint.run_id.clone();
+        let mut proactive_compaction_used = false;
 
         loop {
             match checkpoint.phase.clone() {
@@ -297,63 +302,91 @@ impl Agent {
                     }
                     check_cancelled(cancellation)?;
                     events.emit(AgentEventKind::TurnStarted { turn });
+                    self.validate_compaction_window()?;
 
                     let fixed_messages = self.fixed_messages(memory_context.as_deref());
                     let tool_specs = self.shared.tools.specs();
-                    history = self
-                        .prepare_context(
-                            history,
-                            &fixed_messages,
-                            &tool_specs,
-                            cancellation,
-                            events,
-                        )
-                        .await?;
-                    self.update_session(|session| {
-                        session.messages = history.clone();
-                        session.active_run = Some(checkpoint.clone());
-                        Ok(())
-                    })
-                    .await?;
-
-                    let mut messages = fixed_messages;
-                    messages.extend(history.iter().cloned());
-                    let request = ModelRequest {
-                        messages,
-                        tools: tool_specs,
-                        tool_choice: self.shared.config.tool_choice.clone(),
-                        temperature: self.shared.config.temperature,
-                        max_tokens: self.shared.config.max_output_tokens,
-                    };
-                    let model_span = tracing::info_span!(
-                        "model.call",
-                        model = %self.shared.model.name(),
-                        turn,
-                        streaming = self.shared.config.streaming
-                    );
-                    let response = async {
-                        if self.shared.config.streaming {
-                            let on_delta = |delta| {
-                                events.emit(AgentEventKind::ModelDelta { turn, delta });
-                            };
-                            cancellable(
+                    let outcome = if self.shared.compressor.is_some() {
+                        let prepared = self
+                            .prepare_context(
+                                history,
+                                &fixed_messages,
+                                &tool_specs,
                                 cancellation,
-                                self.shared.model.complete_stream(request, &on_delta),
+                                events,
                             )
-                            .await
-                        } else {
-                            cancellable(cancellation, self.shared.model.complete(request)).await
+                            .await?;
+                        let mut checkpoint_usage = usage;
+                        checkpoint_usage += prepared.usage;
+                        checkpoint.usage = checkpoint_usage;
+                        self.update_session(|session| {
+                            session.messages = prepared.messages.clone();
+                            session.active_run = Some(checkpoint.clone());
+                            session.pending_compaction = None;
+                            Ok(())
+                        })
+                        .await?;
+                        let response = self
+                            .call_model(
+                                turn,
+                                &fixed_messages,
+                                &prepared.messages,
+                                &tool_specs,
+                                cancellation,
+                                events,
+                            )
+                            .await?;
+                        ModelCallOutcome {
+                            response,
+                            history: prepared.messages,
+                            extra_usage: prepared.usage,
+                            compaction: None,
                         }
-                    }
-                    .instrument(model_span)
-                    .await?;
-                    check_cancelled(cancellation)?;
-                    validate_response(&response.message)?;
+                    } else {
+                        self.run_measured_turn(
+                            turn,
+                            history,
+                            &ModelTurnContext {
+                                fixed_messages: &fixed_messages,
+                                tools: &tool_specs,
+                                proactive_allowed: !proactive_compaction_used,
+                                cancellation,
+                                events,
+                            },
+                        )
+                        .await?
+                    };
 
+                    proactive_compaction_used |= outcome.compaction.is_some();
+                    let response = outcome.response;
+                    history = outcome.history;
+                    usage += outcome.extra_usage;
                     usage += response.usage;
+                    let measured_context = self.measured_context(&response.usage);
+                    if measured_context
+                        .as_ref()
+                        .is_some_and(|measured| !self.measured_reached_compact_at(measured))
+                    {
+                        proactive_compaction_used = false;
+                    }
+                    if let Some(compaction) = outcome.compaction {
+                        events.emit(AgentEventKind::ContextCompressed {
+                            before_tokens: compaction.before_tokens,
+                            after_tokens: response.usage.context_tokens as usize,
+                            removed_messages: compaction.removed_messages,
+                            summarized: true,
+                            usage: compaction.usage,
+                            trigger: compaction.trigger,
+                            kept_exchanges: compaction.kept_exchanges,
+                            summary_trimmed: compaction.summary_trimmed,
+                        });
+                    }
                     tracing::debug!(
                         input_tokens = response.usage.input_tokens,
                         output_tokens = response.usage.output_tokens,
+                        cached_input_tokens = response.usage.cached_input_tokens,
+                        cache_write_input_tokens = response.usage.cache_write_input_tokens,
+                        context_tokens = response.usage.context_tokens,
                         finish_reason = ?response.finish_reason,
                         "model call completed"
                     );
@@ -378,6 +411,8 @@ impl Agent {
                         self.update_session(|session| {
                             session.messages = history.clone();
                             session.active_run = None;
+                            session.measured_context = measured_context.clone();
+                            session.pending_compaction = None;
                             Ok(())
                         })
                         .await?;
@@ -388,6 +423,8 @@ impl Agent {
                     self.update_session(|session| {
                         session.messages = history.clone();
                         session.active_run = Some(checkpoint.clone());
+                        session.measured_context = measured_context;
+                        session.pending_compaction = None;
                         Ok(())
                     })
                     .await?;
@@ -480,6 +517,301 @@ impl Agent {
         Ok(output)
     }
 
+    async fn run_measured_turn(
+        &self,
+        turn: usize,
+        history: Vec<Message>,
+        context: &ModelTurnContext<'_>,
+    ) -> Result<ModelCallOutcome> {
+        let measured = self.current_measured_context().await;
+        let mut before_tokens = measured
+            .as_ref()
+            .map(|measured| measured.tokens as usize)
+            .unwrap_or_default();
+        let mut extra_usage = Usage::default();
+        let pending = self.current_pending_compaction().await;
+        let due = self.shared.config.auto_compact
+            && context.proactive_allowed
+            && measured
+                .as_ref()
+                .is_some_and(|measured| self.measured_reached_compact_at(measured));
+        let mut trigger = CompactionTrigger::Proactive;
+        let mut summary = if let Some(pending) = pending {
+            trigger = pending.trigger;
+            before_tokens = pending.before_tokens;
+            extra_usage += pending.usage;
+            Some(SummaryResult {
+                summary: pending.summary,
+                usage: pending.usage,
+                covered_exchanges: pending.covered_exchanges,
+                trimmed: pending.summary_trimmed,
+            })
+        } else if due {
+            let summary = self
+                .summarize_measured_context(
+                    &history,
+                    context.fixed_messages,
+                    context.tools,
+                    context.cancellation,
+                )
+                .await?;
+            extra_usage += summary.usage;
+            self.persist_pending_compaction(&summary, trigger, before_tokens)
+                .await?;
+            Some(summary)
+        } else {
+            None
+        };
+        let mut keep_exchanges = self.shared.config.keep_recent_exchanges.min(
+            summary
+                .as_ref()
+                .map_or(usize::MAX, |summary| summary.covered_exchanges),
+        );
+
+        loop {
+            let (candidate, removed_messages, kept_exchanges) = if let Some(summary) = &summary {
+                build_compacted_context(&history, &summary.summary, keep_exchanges)?
+            } else {
+                (history.clone(), 0, 0)
+            };
+            match self
+                .call_model(
+                    turn,
+                    context.fixed_messages,
+                    &candidate,
+                    context.tools,
+                    context.cancellation,
+                    context.events,
+                )
+                .await
+            {
+                Ok(response) => {
+                    let compaction = summary.as_ref().map(|summary| MeasuredCompaction {
+                        before_tokens,
+                        removed_messages,
+                        kept_exchanges,
+                        summary_trimmed: summary.trimmed,
+                        trigger,
+                        usage: summary.usage,
+                    });
+                    return Ok(ModelCallOutcome {
+                        response,
+                        history: candidate,
+                        extra_usage,
+                        compaction,
+                    });
+                }
+                Err(error) if is_context_overflow(&error) && self.shared.config.auto_compact => {
+                    if summary.is_none() {
+                        trigger = CompactionTrigger::ProviderOverflow;
+                        let created = self
+                            .summarize_measured_context(
+                                &history,
+                                context.fixed_messages,
+                                context.tools,
+                                context.cancellation,
+                            )
+                            .await?;
+                        extra_usage += created.usage;
+                        keep_exchanges = self
+                            .shared
+                            .config
+                            .keep_recent_exchanges
+                            .min(created.covered_exchanges);
+                        self.persist_pending_compaction(&created, trigger, before_tokens)
+                            .await?;
+                        summary = Some(created);
+                        continue;
+                    }
+                    if kept_exchanges > 0 {
+                        keep_exchanges = kept_exchanges - 1;
+                        continue;
+                    }
+                    return Err(Error::Context(
+                        "context still exceeds the provider window after compaction with no retained exchanges"
+                            .to_owned(),
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn summarize_measured_context(
+        &self,
+        history: &[Message],
+        fixed_messages: &[Message],
+        tools: &[crate::ToolSpec],
+        cancellation: &CancellationToken,
+    ) -> Result<SummaryResult> {
+        summarize_history(
+            self.shared.model.as_ref(),
+            fixed_messages,
+            tools,
+            history,
+            cancellation,
+        )
+        .await
+    }
+
+    async fn current_pending_compaction(&self) -> Option<PendingCompaction> {
+        self.state.session.read().await.pending_compaction.clone()
+    }
+
+    async fn persist_pending_compaction(
+        &self,
+        summary: &SummaryResult,
+        trigger: CompactionTrigger,
+        before_tokens: usize,
+    ) -> Result<()> {
+        let pending = PendingCompaction {
+            summary: summary.summary.clone(),
+            usage: summary.usage,
+            covered_exchanges: summary.covered_exchanges,
+            summary_trimmed: summary.trimmed,
+            trigger,
+            before_tokens,
+        };
+        self.update_session(|session| {
+            session.pending_compaction = Some(pending.clone());
+            Ok(())
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn call_model(
+        &self,
+        turn: usize,
+        fixed_messages: &[Message],
+        history: &[Message],
+        tools: &[crate::ToolSpec],
+        cancellation: &CancellationToken,
+        events: &EventContext,
+    ) -> Result<ModelResponse> {
+        let mut messages = fixed_messages.to_vec();
+        messages.extend(history.iter().cloned());
+        let request = ModelRequest {
+            messages,
+            tools: tools.to_vec(),
+            tool_choice: self.shared.config.tool_choice.clone(),
+            temperature: self.shared.config.temperature,
+            max_tokens: self.shared.config.max_output_tokens,
+        };
+        let model_span = tracing::info_span!(
+            "model.call",
+            purpose = "agent",
+            model = %self.shared.model.name(),
+            turn,
+            streaming = self.shared.config.streaming,
+            input_tokens = tracing::field::Empty,
+            output_tokens = tracing::field::Empty,
+            cached_input_tokens = tracing::field::Empty,
+            cache_write_input_tokens = tracing::field::Empty,
+            context_tokens = tracing::field::Empty,
+            finish_reason = tracing::field::Empty
+        );
+        let response = async {
+            if self.shared.config.streaming {
+                let on_delta = |delta| {
+                    events.emit(AgentEventKind::ModelDelta { turn, delta });
+                };
+                cancellable(
+                    cancellation,
+                    self.shared.model.complete_stream(request, &on_delta),
+                )
+                .await
+            } else {
+                cancellable(cancellation, self.shared.model.complete(request)).await
+            }
+        }
+        .instrument(model_span.clone())
+        .await?;
+        check_cancelled(cancellation)?;
+        validate_response(&response.message)?;
+
+        model_span.record("input_tokens", response.usage.input_tokens);
+        model_span.record("output_tokens", response.usage.output_tokens);
+        model_span.record("cached_input_tokens", response.usage.cached_input_tokens);
+        model_span.record(
+            "cache_write_input_tokens",
+            response.usage.cache_write_input_tokens,
+        );
+        model_span.record("context_tokens", response.usage.context_tokens);
+        model_span.record("finish_reason", format!("{:?}", response.finish_reason));
+        Ok(response)
+    }
+
+    async fn current_measured_context(&self) -> Option<MeasuredContext> {
+        self.state
+            .session
+            .read()
+            .await
+            .measured_context
+            .clone()
+            .filter(|measured| measured.model == self.shared.model.name())
+    }
+
+    fn measured_context(&self, usage: &Usage) -> Option<MeasuredContext> {
+        (usage.context_tokens > 0).then(|| MeasuredContext {
+            tokens: usage.context_tokens,
+            model: self.shared.model.name().to_owned(),
+        })
+    }
+
+    fn measured_reached_compact_at(&self, measured: &MeasuredContext) -> bool {
+        if measured.model != self.shared.model.name() {
+            return false;
+        }
+        let Some(window) = self.context_window() else {
+            return false;
+        };
+        measured.tokens as usize >= self.compact_at(window)
+    }
+
+    fn context_window(&self) -> Option<usize> {
+        self.shared
+            .config
+            .context_window
+            .or_else(|| self.shared.model.context_window())
+    }
+
+    fn compact_at(&self, context_window: usize) -> usize {
+        let percent_budget = context_window
+            .saturating_mul(self.shared.config.compact_threshold_percent as usize)
+            / 100;
+        let output_reserve = self
+            .shared
+            .config
+            .max_output_tokens
+            .map(|tokens| tokens as usize)
+            .unwrap_or(self.shared.config.reserve_output_tokens);
+        percent_budget
+            .min(context_window.saturating_sub(output_reserve))
+            .max(1)
+    }
+
+    fn validate_compaction_window(&self) -> Result<()> {
+        if !self.shared.config.auto_compact || self.shared.compressor.is_some() {
+            return Ok(());
+        }
+        let Some(window) = self.context_window() else {
+            return Ok(());
+        };
+        let output_reserve = self
+            .shared
+            .config
+            .max_output_tokens
+            .map(|tokens| tokens as usize)
+            .unwrap_or(self.shared.config.reserve_output_tokens);
+        if output_reserve >= window {
+            return Err(Error::Configuration(format!(
+                "output reserve ({output_reserve}) must be smaller than model context window ({window})"
+            )));
+        }
+        Ok(())
+    }
+
     async fn prepare_context(
         &self,
         history: Vec<Message>,
@@ -487,12 +819,18 @@ impl Agent {
         tools: &[crate::ToolSpec],
         cancellation: &CancellationToken,
         events: &EventContext,
-    ) -> Result<Vec<Message>> {
+    ) -> Result<PreparedContext> {
         let Some(compressor) = &self.shared.compressor else {
-            return Ok(history);
+            return Ok(PreparedContext {
+                messages: history,
+                usage: Usage::default(),
+            });
         };
         let Some(budget) = self.input_budget() else {
-            return Ok(history);
+            return Ok(PreparedContext {
+                messages: history,
+                usage: Usage::default(),
+            });
         };
 
         let fixed_tokens = self.shared.token_counter.count_messages(fixed_messages)
@@ -506,27 +844,58 @@ impl Agent {
 
         let current = self.shared.token_counter.count_messages(&history);
         if current <= available {
-            return Ok(history);
+            return Ok(PreparedContext {
+                messages: history,
+                usage: Usage::default(),
+            });
         }
 
         let compression_span = tracing::info_span!(
             "context.compress",
             budget_tokens = available,
-            history_tokens = current
+            history_tokens = current,
+            model_input_tokens = ?self.model_input_budget(),
+            compression_input_tokens = tracing::field::Empty,
+            compression_output_tokens = tracing::field::Empty,
+            compression_cached_input_tokens = tracing::field::Empty,
+            compression_cache_write_input_tokens = tracing::field::Empty,
+            compression_after_tokens = tracing::field::Empty,
+            compression_removed_messages = tracing::field::Empty,
+            compression_summarized = tracing::field::Empty
         );
         let compression = async {
             cancellable(
                 cancellation,
-                compressor.compress(CompressionRequest {
-                    messages: history,
-                    budget_tokens: available,
-                    token_counter: self.shared.token_counter.clone(),
-                }),
+                compressor.compress_with_context(
+                    CompressionRequest {
+                        messages: history,
+                        budget_tokens: available,
+                        token_counter: self.shared.token_counter.clone(),
+                    },
+                    CompressionContext {
+                        fixed_messages: fixed_messages.to_vec(),
+                        tools: tools.to_vec(),
+                        model_input_tokens: self.model_input_budget(),
+                    },
+                ),
             )
             .await
         }
-        .instrument(compression_span)
+        .instrument(compression_span.clone())
         .await?;
+        compression_span.record("compression_input_tokens", compression.usage.input_tokens);
+        compression_span.record("compression_output_tokens", compression.usage.output_tokens);
+        compression_span.record(
+            "compression_cached_input_tokens",
+            compression.usage.cached_input_tokens,
+        );
+        compression_span.record(
+            "compression_cache_write_input_tokens",
+            compression.usage.cache_write_input_tokens,
+        );
+        compression_span.record("compression_after_tokens", compression.after_tokens);
+        compression_span.record("compression_removed_messages", compression.removed_messages);
+        compression_span.record("compression_summarized", compression.summarized);
         validate_history(&compression.messages)?;
 
         if compression.removed_messages > 0 {
@@ -535,6 +904,10 @@ impl Agent {
                 after_tokens: compression.after_tokens,
                 removed_messages: compression.removed_messages,
                 summarized: compression.summarized,
+                usage: compression.usage,
+                trigger: CompactionTrigger::Proactive,
+                kept_exchanges: 0,
+                summary_trimmed: false,
             });
         }
         if compression.after_tokens > available {
@@ -548,19 +921,29 @@ impl Agent {
             after_tokens = compression.after_tokens,
             removed_messages = compression.removed_messages,
             summarized = compression.summarized,
+            compression_input_tokens = compression.usage.input_tokens,
+            compression_output_tokens = compression.usage.output_tokens,
+            compression_cached_input_tokens = compression.usage.cached_input_tokens,
+            compression_cache_write_input_tokens = compression.usage.cache_write_input_tokens,
             "context compressed"
         );
 
-        Ok(compression.messages)
+        Ok(PreparedContext {
+            messages: compression.messages,
+            usage: compression.usage,
+        })
     }
 
-    fn input_budget(&self) -> Option<usize> {
-        let model_budget = self
-            .shared
+    fn model_input_budget(&self) -> Option<usize> {
+        self.shared
             .config
             .context_window
             .or_else(|| self.shared.model.context_window())
-            .map(|window| window.saturating_sub(self.shared.config.reserve_output_tokens));
+            .map(|window| window.saturating_sub(self.shared.config.reserve_output_tokens))
+    }
+
+    fn input_budget(&self) -> Option<usize> {
+        let model_budget = self.model_input_budget();
         let compressor_budget = self
             .shared
             .compressor
@@ -789,6 +1172,8 @@ fn emit_run_result(events: &EventContext, result: &Result<AgentOutput>) {
                 turns = output.turns,
                 input_tokens = output.usage.input_tokens,
                 output_tokens = output.usage.output_tokens,
+                cached_input_tokens = output.usage.cached_input_tokens,
+                cache_write_input_tokens = output.usage.cache_write_input_tokens,
                 "agent run completed"
             );
             events.emit(AgentEventKind::RunCompleted {
@@ -801,6 +1186,35 @@ fn emit_run_result(events: &EventContext, result: &Result<AgentOutput>) {
             error: error.to_string(),
         }),
     }
+}
+
+struct PreparedContext {
+    messages: Vec<Message>,
+    usage: Usage,
+}
+
+struct ModelCallOutcome {
+    response: ModelResponse,
+    history: Vec<Message>,
+    extra_usage: Usage,
+    compaction: Option<MeasuredCompaction>,
+}
+
+struct ModelTurnContext<'a> {
+    fixed_messages: &'a [Message],
+    tools: &'a [crate::ToolSpec],
+    proactive_allowed: bool,
+    cancellation: &'a CancellationToken,
+    events: &'a EventContext,
+}
+
+struct MeasuredCompaction {
+    before_tokens: usize,
+    removed_messages: usize,
+    kept_exchanges: usize,
+    summary_trimmed: bool,
+    trigger: CompactionTrigger,
+    usage: Usage,
 }
 
 fn check_cancelled(cancellation: &CancellationToken) -> Result<()> {

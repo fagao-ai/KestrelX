@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Message name used for synthetic context checkpoints and omission markers.
+pub const CONTEXT_MESSAGE_NAME: &str = "kestrel_context";
+
 /// Who produced a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,6 +162,11 @@ impl Message {
         self.content.is_empty() && self.tool_calls.is_empty()
     }
 
+    /// Returns whether this message is a synthetic context marker.
+    pub fn is_context_marker(&self) -> bool {
+        self.name.as_deref() == Some(CONTEXT_MESSAGE_NAME)
+    }
+
     fn simple(role: Role, text: impl Into<String>) -> Self {
         Self {
             role,
@@ -202,12 +210,28 @@ impl From<Vec<ContentPart>> for Message {
 /// Token accounting reported by a model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
-    /// Input tokens.
+    /// Provider-reported input tokens.
+    ///
+    /// Some providers include cached prompt tokens in this value while others
+    /// report them separately. Use [`Usage::cached_input_tokens`] for cache
+    /// diagnostics rather than subtracting it from this field.
     #[serde(default)]
     pub input_tokens: u32,
     /// Output tokens.
     #[serde(default)]
     pub output_tokens: u32,
+    /// Input tokens served from a provider prompt cache.
+    #[serde(default)]
+    pub cached_input_tokens: u32,
+    /// Input tokens written into a provider prompt cache.
+    #[serde(default)]
+    pub cache_write_input_tokens: u32,
+    /// Provider-normalized context size after this response completed.
+    ///
+    /// Providers with different cache accounting populate this consistently.
+    /// It is a measurement, not an additive billing counter.
+    #[serde(default)]
+    pub context_tokens: u32,
 }
 
 impl Usage {
@@ -221,6 +245,13 @@ impl std::ops::AddAssign for Usage {
     fn add_assign(&mut self, rhs: Self) {
         self.input_tokens = self.input_tokens.saturating_add(rhs.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(rhs.output_tokens);
+        self.cached_input_tokens = self
+            .cached_input_tokens
+            .saturating_add(rhs.cached_input_tokens);
+        self.cache_write_input_tokens = self
+            .cache_write_input_tokens
+            .saturating_add(rhs.cache_write_input_tokens);
+        self.context_tokens = rhs.context_tokens;
     }
 }
 
