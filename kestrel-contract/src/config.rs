@@ -240,7 +240,8 @@ impl AgentConfig {
             context_window: self.openai.context_window,
             timeout_seconds: self.openai.timeout_seconds,
             stream_usage: self.openai.stream_usage,
-            headers: BTreeMap::new(),
+            headers: self.openai.headers.clone(),
+            extra_body: self.openai.extra_body.clone(),
         })
     }
 
@@ -377,6 +378,19 @@ impl AgentConfig {
         if self.provider.is_none() && self.openai.timeout_seconds == Some(0) {
             return Err(invalid("openai.timeout_seconds must be greater than zero"));
         }
+        if self.provider.is_none() {
+            let reserved = ["model", "messages", "stream", "tools", "tool_choice"];
+            if let Some(key) = self
+                .openai
+                .extra_body
+                .keys()
+                .find(|key| reserved.contains(&key.as_str()))
+            {
+                return Err(invalid(&format!(
+                    "openai.extra_body cannot override reserved field `{key}`"
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -401,6 +415,11 @@ pub struct OpenAiSettings {
     pub timeout_seconds: Option<u64>,
     /// Request usage in streamed responses.
     pub stream_usage: Option<bool>,
+    /// Additional HTTP headers. `extra_headers` is accepted as an alias.
+    #[serde(alias = "extra_headers")]
+    pub headers: BTreeMap<String, String>,
+    /// Extra JSON fields merged into the request body.
+    pub extra_body: BTreeMap<String, serde_json::Value>,
 }
 
 /// Long-term memory settings.
@@ -611,12 +630,34 @@ mod tests {
     fn parses_provider_fixture() {
         let config = AgentConfig::parse_json(include_str!("../fixtures/provider.json")).unwrap();
         config.validate(false, &all_capabilities()).unwrap();
-        assert_eq!(config.provider_config().kind, ProviderKind::Anthropic);
+        let provider = config.provider_config();
+        assert_eq!(provider.kind, ProviderKind::Anthropic);
+        assert_eq!(provider.headers["X-Kestrel-Test"], "provider-fixture");
+        assert_eq!(provider.extra_body["top_p"], 0.8);
         assert!(
             config
                 .required_capabilities(false)
                 .contains(Capability::Anthropic)
         );
+    }
+
+    #[test]
+    fn legacy_openai_accepts_extra_headers_and_extra_body() {
+        let config = AgentConfig::parse_json(
+            r#"{
+                "schema_version": 2,
+                "openai": {
+                    "model": "test",
+                    "extra_headers": {"X-Test": "yes"},
+                    "extra_body": {"reasoning_effort": "none"}
+                }
+            }"#,
+        )
+        .unwrap();
+        config.validate(false, &all_capabilities()).unwrap();
+        let provider = config.provider_config();
+        assert_eq!(provider.headers["X-Test"], "yes");
+        assert_eq!(provider.extra_body["reasoning_effort"], "none");
     }
 
     #[test]

@@ -51,7 +51,24 @@ with Agent({
 ```
 
 `provider.kind` accepts `openai_chat`, `openai_responses`, `anthropic`, or
-`gemini`. The legacy `openai` section remains supported.
+`gemini`. The legacy `openai` section remains supported. Provider configs may
+also pass `extra_headers` (an alias for `headers`) and `extra_body`, which is
+merged into the final provider request body:
+
+```python
+config = {
+    "provider": {
+        "kind": "openai_chat",
+        "model": "deepseek/deepseek-flash",
+        "extra_headers": {"X-Tenant": "acme"},
+        "extra_body": {
+            "reasoning_effort": "none",
+            "thinking": {"type": "disabled"},
+            "top_p": 0.8,
+        },
+    },
+}
+```
 
 The native run is blocking. In an async Python application, call it through
 `asyncio.to_thread` or your framework's equivalent worker mechanism.

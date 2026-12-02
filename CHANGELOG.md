@@ -18,6 +18,9 @@
 - Include model-assisted compression usage in `AgentOutput`, run checkpoints,
   events, and tracing.
 - Add structured provider context-window errors.
+- Support `extra_headers` (alias of `headers`) and recursive `extra_body`
+  merging for every built-in provider; protocol fields such as `model`,
+  `messages`, `input`, and `tools` remain protected.
 
 ### Breaking
 

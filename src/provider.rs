@@ -4,7 +4,7 @@ use reqwest::{
     Client, Response, StatusCode,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::{Error, Result};
 
@@ -109,6 +109,28 @@ pub(crate) fn insert_extra_headers(
         headers.insert(name, value);
     }
     Ok(())
+}
+
+pub(crate) fn merge_extra_body(body: &mut Map<String, Value>, extra: &BTreeMap<String, Value>) {
+    for (key, value) in extra {
+        if let (Some(Value::Object(target)), Value::Object(source)) = (body.get_mut(key), value) {
+            merge_object(target, source);
+        } else {
+            body.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+fn merge_object(target: &mut Map<String, Value>, source: &Map<String, Value>) {
+    for (key, value) in source {
+        if let (Some(Value::Object(current)), Value::Object(incoming)) =
+            (target.get_mut(key), value)
+        {
+            merge_object(current, incoming);
+        } else {
+            target.insert(key.clone(), value.clone());
+        }
+    }
 }
 
 pub(crate) fn build_http_client(headers: HeaderMap, timeout: Duration) -> Result<Client> {

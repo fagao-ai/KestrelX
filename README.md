@@ -581,7 +581,13 @@ cargo build -p kestrel-ffi --release
     "api_version": "optional; defaults to 2023-06-01",
     "context_window": 200000,
     "timeout_seconds": 120,
-    "headers": {}
+    "extra_headers": {
+      "X-Provider-Trace": "enabled"
+    },
+    "extra_body": {
+      "thinking": { "type": "disabled" },
+      "top_p": 0.8
+    }
   }
 }
 ```
@@ -589,6 +595,20 @@ cargo build -p kestrel-ffi --release
 `provider.kind` 支持 `openai_chat`、`openai_responses`、`anthropic` 和 `gemini`。
 旧版 `"openai": {...}` 配置继续兼容；两者同时出现时 `provider` 优先。C ABI、Python、
 Go 和 Node 共享同一份配置契约。
+
+`extra_headers` 是 `headers` 的兼容别名，二者选择其一即可。`extra_body` 会深度合并到
+最终 provider 请求体，可用于 `reasoning_effort`、`thinking`、`top_p` 等厂商字段；
+`model`、`messages`、`tools` 等协议结构字段不允许被覆盖。OpenAI-compatible 中常用：
+
+```json
+{
+  "extra_body": {
+    "reasoning_effort": "none",
+    "thinking": { "type": "disabled" },
+    "top_p": 0.8
+  }
+}
+```
 
 自定义模型通过 `kestrel_agent_new_with_model` 注册。callback 收到序列化的
 `ModelRequest`，返回序列化的 `ModelResponse`。需要 token 级输出时使用

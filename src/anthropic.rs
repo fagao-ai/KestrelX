@@ -14,8 +14,8 @@ use crate::{
     ContentPart, Error, FinishReason, Message, Model, ModelDelta, ModelRequest, ModelResponse,
     Result, Role, ToolSpec, Usage,
     provider::{
-        build_http_client, ensure_success, insert_extra_headers, json_response, model_error,
-        object_tool_arguments, parse_data_url, read_sse, resolve_versioned_endpoint,
+        build_http_client, ensure_success, insert_extra_headers, json_response, merge_extra_body,
+        model_error, object_tool_arguments, parse_data_url, read_sse, resolve_versioned_endpoint,
         validate_provider_config,
     },
 };
@@ -32,6 +32,7 @@ pub struct Anthropic {
     endpoint: String,
     context_window: Option<usize>,
     default_max_tokens: u32,
+    extra_body: BTreeMap<String, Value>,
 }
 
 impl std::fmt::Debug for Anthropic {
@@ -42,6 +43,7 @@ impl std::fmt::Debug for Anthropic {
             .field("endpoint", &self.endpoint)
             .field("context_window", &self.context_window)
             .field("default_max_tokens", &self.default_max_tokens)
+            .field("extra_body", &self.extra_body.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
 }
@@ -95,6 +97,7 @@ impl Anthropic {
         if let Some(temperature) = request.temperature {
             body.insert("temperature".to_owned(), json!(temperature));
         }
+        merge_extra_body(&mut body, &self.extra_body);
         Value::Object(body)
     }
 }
@@ -141,6 +144,7 @@ pub struct AnthropicBuilder {
     timeout: Duration,
     headers: BTreeMap<String, String>,
     default_max_tokens: u32,
+    extra_body: BTreeMap<String, Value>,
 }
 
 impl AnthropicBuilder {
@@ -154,6 +158,7 @@ impl AnthropicBuilder {
             timeout: Duration::from_secs(120),
             headers: BTreeMap::new(),
             default_max_tokens: DEFAULT_MAX_TOKENS,
+            extra_body: BTreeMap::new(),
         }
     }
 
@@ -199,6 +204,12 @@ impl AnthropicBuilder {
         self
     }
 
+    /// Merges extra JSON fields into every request body.
+    pub fn extra_body(mut self, extra_body: BTreeMap<String, Value>) -> Self {
+        self.extra_body = extra_body;
+        self
+    }
+
     /// Builds the provider.
     pub fn build(self) -> Result<Anthropic> {
         validate_provider_config(&self.model, &self.base_url)?;
@@ -226,6 +237,7 @@ impl AnthropicBuilder {
             endpoint,
             context_window: self.context_window,
             default_max_tokens: self.default_max_tokens,
+            extra_body: self.extra_body,
         })
     }
 }
@@ -737,6 +749,28 @@ mod tests {
         assert_eq!(body["tools"][0]["name"], "echo");
         assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
         assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
+    }
+
+    #[test]
+    fn merges_extra_body_into_anthropic_request() {
+        let request = ModelRequest {
+            messages: vec![Message::user("hello")],
+            tools: Vec::new(),
+            tool_choice: crate::ToolChoice::Auto,
+            temperature: None,
+            max_tokens: None,
+        };
+        let provider = Anthropic::builder("claude-test")
+            .api_key("test")
+            .extra_body(BTreeMap::from([(
+                "thinking".to_owned(),
+                json!({"type": "disabled"}),
+            )]))
+            .build()
+            .unwrap();
+        let body = provider.request_body(&request, false);
+
+        assert_eq!(body["thinking"]["type"], "disabled");
     }
 
     #[test]

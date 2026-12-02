@@ -14,8 +14,8 @@ use crate::{
     ContentPart, Error, FinishReason, Message, Model, ModelDelta, ModelRequest, ModelResponse,
     Result, Role, ToolSpec, Usage,
     provider::{
-        build_http_client, ensure_success, insert_extra_headers, json_response, model_error,
-        parse_data_url, read_sse, validate_provider_config,
+        build_http_client, ensure_success, insert_extra_headers, json_response, merge_extra_body,
+        model_error, parse_data_url, read_sse, validate_provider_config,
     },
 };
 
@@ -28,6 +28,7 @@ pub struct Gemini {
     model: String,
     base_url: String,
     context_window: Option<usize>,
+    extra_body: BTreeMap<String, Value>,
 }
 
 impl std::fmt::Debug for Gemini {
@@ -37,6 +38,7 @@ impl std::fmt::Debug for Gemini {
             .field("model", &self.model)
             .field("base_url", &self.base_url)
             .field("context_window", &self.context_window)
+            .field("extra_body", &self.extra_body.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
 }
@@ -112,6 +114,7 @@ impl Gemini {
         if !generation.is_empty() {
             body.insert("generationConfig".to_owned(), Value::Object(generation));
         }
+        merge_extra_body(&mut body, &self.extra_body);
         Value::Object(body)
     }
 }
@@ -168,6 +171,7 @@ pub struct GeminiBuilder {
     context_window: Option<usize>,
     timeout: Duration,
     headers: BTreeMap<String, String>,
+    extra_body: BTreeMap<String, Value>,
 }
 
 impl GeminiBuilder {
@@ -179,6 +183,7 @@ impl GeminiBuilder {
             context_window: None,
             timeout: Duration::from_secs(120),
             headers: BTreeMap::new(),
+            extra_body: BTreeMap::new(),
         }
     }
 
@@ -212,6 +217,12 @@ impl GeminiBuilder {
         self
     }
 
+    /// Merges extra JSON fields into every request body.
+    pub fn extra_body(mut self, extra_body: BTreeMap<String, Value>) -> Self {
+        self.extra_body = extra_body;
+        self
+    }
+
     /// Builds the provider.
     pub fn build(self) -> Result<Gemini> {
         validate_provider_config(&self.model, &self.base_url)?;
@@ -230,6 +241,7 @@ impl GeminiBuilder {
             model: self.model,
             base_url: self.base_url,
             context_window: self.context_window,
+            extra_body: self.extra_body,
         })
     }
 }
@@ -728,6 +740,40 @@ mod tests {
         assert!(body["contents"][2]["parts"][0]["functionResponse"]["id"].is_null());
         assert_eq!(body["tools"][0]["functionDeclarations"][0]["name"], "echo");
         assert_eq!(body["generationConfig"]["maxOutputTokens"], 100);
+    }
+
+    #[test]
+    fn merges_nested_extra_body_into_gemini_generation_config() {
+        let request = ModelRequest {
+            messages: vec![Message::user("hello")],
+            tools: Vec::new(),
+            tool_choice: crate::ToolChoice::Auto,
+            temperature: Some(0.2),
+            max_tokens: Some(100),
+        };
+        let provider = Gemini::builder("gemini-test")
+            .api_key("test")
+            .extra_body(BTreeMap::from([(
+                "generationConfig".to_owned(),
+                json!({
+                    "topP": 0.8,
+                    "thinkingConfig": {"thinkingBudget": 0}
+                }),
+            )]))
+            .build()
+            .unwrap();
+        let body = provider.request_body(&request);
+
+        let temperature = body["generationConfig"]["temperature"]
+            .as_f64()
+            .expect("temperature");
+        assert!((temperature - 0.2).abs() < 1e-6);
+        assert_eq!(body["generationConfig"]["maxOutputTokens"], 100);
+        assert_eq!(body["generationConfig"]["topP"], 0.8);
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            0
+        );
     }
 
     #[test]

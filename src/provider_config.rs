@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{Error, Model, Result};
 
@@ -67,8 +68,11 @@ pub struct ProviderConfig {
     pub timeout_seconds: Option<u64>,
     /// Request streaming usage, currently used by Chat Completions.
     pub stream_usage: Option<bool>,
-    /// Additional HTTP headers.
+    /// Additional HTTP headers. `extra_headers` is accepted as an alias.
+    #[serde(alias = "extra_headers")]
     pub headers: BTreeMap<String, String>,
+    /// Extra JSON fields merged into the provider request body.
+    pub extra_body: BTreeMap<String, Value>,
 }
 
 impl Default for ProviderConfig {
@@ -83,6 +87,7 @@ impl Default for ProviderConfig {
             timeout_seconds: None,
             stream_usage: None,
             headers: BTreeMap::new(),
+            extra_body: BTreeMap::new(),
         }
     }
 }
@@ -100,6 +105,7 @@ impl std::fmt::Debug for ProviderConfig {
             .field("timeout_seconds", &self.timeout_seconds)
             .field("stream_usage", &self.stream_usage)
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("extra_body", &self.extra_body.keys().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -147,6 +153,16 @@ impl ProviderConfig {
                 "timeout must be greater than zero".to_owned(),
             ));
         }
+        if let Some(key) = self
+            .extra_body
+            .keys()
+            .find(|key| reserved_extra_body_keys(self.kind).contains(&key.as_str()))
+        {
+            return Err(Error::Configuration(format!(
+                "extra_body cannot override reserved field `{key}` for {}",
+                self.kind
+            )));
+        }
         Ok(())
     }
 
@@ -184,6 +200,7 @@ impl ProviderConfig {
         for (name, value) in &self.headers {
             builder = builder.header(name, value);
         }
+        builder = builder.extra_body(self.extra_body.clone());
         Ok(Arc::new(builder.build()?))
     }
 
@@ -212,6 +229,7 @@ impl ProviderConfig {
         for (name, value) in &self.headers {
             builder = builder.header(name, value);
         }
+        builder = builder.extra_body(self.extra_body.clone());
         Ok(Arc::new(builder.build()?))
     }
 
@@ -243,6 +261,7 @@ impl ProviderConfig {
         for (name, value) in &self.headers {
             builder = builder.header(name, value);
         }
+        builder = builder.extra_body(self.extra_body.clone());
         Ok(Arc::new(builder.build()?))
     }
 
@@ -274,6 +293,7 @@ impl ProviderConfig {
         for (name, value) in &self.headers {
             builder = builder.header(name, value);
         }
+        builder = builder.extra_body(self.extra_body.clone());
         Ok(Arc::new(builder.build()?))
     }
 
@@ -291,6 +311,31 @@ impl ProviderConfig {
         Err(Error::Configuration(format!(
             "provider `{provider}` requires the `{feature}` feature"
         )))
+    }
+}
+
+fn reserved_extra_body_keys(kind: ProviderKind) -> &'static [&'static str] {
+    match kind {
+        ProviderKind::OpenAiChat => &["model", "messages", "stream", "tools", "tool_choice"],
+        ProviderKind::OpenAiResponses => &[
+            "model",
+            "input",
+            "instructions",
+            "stream",
+            "store",
+            "tools",
+            "tool_choice",
+        ],
+        ProviderKind::Anthropic => &[
+            "model",
+            "messages",
+            "system",
+            "max_tokens",
+            "stream",
+            "tools",
+            "tool_choice",
+        ],
+        ProviderKind::Gemini => &["contents", "systemInstruction", "tools", "toolConfig"],
     }
 }
 
@@ -322,6 +367,38 @@ mod tests {
         let config: ProviderConfig =
             serde_json::from_str(r#"{"kind":"openai","model":"gpt-test"}"#).unwrap();
         assert_eq!(config.kind, ProviderKind::OpenAiChat);
+    }
+
+    #[test]
+    fn parses_extra_headers_alias_and_extra_body() {
+        let config: ProviderConfig = serde_json::from_str(
+            r#"{
+                "kind": "openai_chat",
+                "model": "test",
+                "extra_headers": {"X-Test": "yes"},
+                "extra_body": {"reasoning_effort": "low", "top_p": 0.9}
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.headers["X-Test"], "yes");
+        assert_eq!(config.extra_body["reasoning_effort"], "low");
+        assert_eq!(config.extra_body["top_p"], 0.9);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn rejects_reserved_extra_body_fields() {
+        let config: ProviderConfig = serde_json::from_str(
+            r#"{
+                "kind": "openai_chat",
+                "model": "test",
+                "extra_body": {"messages": []}
+            }"#,
+        )
+        .unwrap();
+
+        assert!(config.validate().is_err());
     }
 
     #[test]

@@ -13,7 +13,8 @@ use crate::{
     Result, Role, ToolSpec, Usage,
     provider::{
         build_http_client, decode_tool_arguments, ensure_success, insert_extra_headers,
-        json_response, model_error, read_sse, resolve_endpoint, validate_provider_config,
+        json_response, merge_extra_body, model_error, read_sse, resolve_endpoint,
+        validate_provider_config,
     },
 };
 
@@ -31,6 +32,7 @@ pub struct OpenAiCompatible {
     endpoint: String,
     context_window: Option<usize>,
     include_stream_usage: bool,
+    extra_body: BTreeMap<String, Value>,
 }
 
 impl std::fmt::Debug for OpenAiCompatible {
@@ -41,6 +43,7 @@ impl std::fmt::Debug for OpenAiCompatible {
             .field("endpoint", &self.endpoint)
             .field("context_window", &self.context_window)
             .field("include_stream_usage", &self.include_stream_usage)
+            .field("extra_body", &self.extra_body.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
 }
@@ -63,22 +66,17 @@ impl OpenAiCompatible {
         builder.build()
     }
 
-    fn request_body(
-        request: &ModelRequest,
-        model: &str,
-        stream: bool,
-        include_stream_usage: bool,
-    ) -> Value {
+    fn request_body(&self, request: &ModelRequest, stream: bool) -> Value {
         let messages = request
             .messages
             .iter()
             .map(wire_message)
             .collect::<Vec<_>>();
         let mut body = Map::new();
-        body.insert("model".to_owned(), Value::String(model.to_owned()));
+        body.insert("model".to_owned(), Value::String(self.model.clone()));
         body.insert("messages".to_owned(), Value::Array(messages));
         body.insert("stream".to_owned(), Value::Bool(stream));
-        if stream && include_stream_usage {
+        if stream && self.include_stream_usage {
             body.insert(
                 "stream_options".to_owned(),
                 json!({ "include_usage": true }),
@@ -101,6 +99,7 @@ impl OpenAiCompatible {
         if let Some(max_tokens) = request.max_tokens {
             body.insert("max_tokens".to_owned(), json!(max_tokens));
         }
+        merge_extra_body(&mut body, &self.extra_body);
         Value::Object(body)
     }
 }
@@ -116,7 +115,7 @@ impl Model for OpenAiCompatible {
     }
 
     async fn complete(&self, request: ModelRequest) -> Result<ModelResponse> {
-        let body = Self::request_body(&request, &self.model, false, false);
+        let body = self.request_body(&request, false);
         let response = self.client.post(&self.endpoint).json(&body).send().await?;
         let raw = json_response(response).await?;
         let parsed: ChatResponse = serde_json::from_value(raw.clone())?;
@@ -161,7 +160,7 @@ impl Model for OpenAiCompatible {
         request: ModelRequest,
         on_delta: &(dyn Fn(ModelDelta) + Send + Sync),
     ) -> Result<ModelResponse> {
-        let body = Self::request_body(&request, &self.model, true, self.include_stream_usage);
+        let body = self.request_body(&request, true);
         let response = self.client.post(&self.endpoint).json(&body).send().await?;
         let response = ensure_success(response).await?;
 
@@ -195,6 +194,7 @@ pub struct OpenAiCompatibleBuilder {
     timeout: Duration,
     headers: BTreeMap<String, String>,
     include_stream_usage: bool,
+    extra_body: BTreeMap<String, Value>,
 }
 
 impl OpenAiCompatibleBuilder {
@@ -207,6 +207,7 @@ impl OpenAiCompatibleBuilder {
             timeout: Duration::from_secs(120),
             headers: BTreeMap::new(),
             include_stream_usage: true,
+            extra_body: BTreeMap::new(),
         }
     }
 
@@ -246,6 +247,12 @@ impl OpenAiCompatibleBuilder {
         self
     }
 
+    /// Merges extra JSON fields into every request body.
+    pub fn extra_body(mut self, extra_body: BTreeMap<String, Value>) -> Self {
+        self.extra_body = extra_body;
+        self
+    }
+
     /// Builds the provider.
     pub fn build(self) -> Result<OpenAiCompatible> {
         validate_provider_config(&self.model, &self.base_url)?;
@@ -268,6 +275,7 @@ impl OpenAiCompatibleBuilder {
             endpoint,
             context_window: self.context_window,
             include_stream_usage: self.include_stream_usage,
+            extra_body: self.extra_body,
         })
     }
 }
@@ -692,6 +700,31 @@ mod tests {
             wire_tool_choice(&ToolChoice::Auto),
             Value::String(value) if value == "auto"
         ));
+    }
+
+    #[test]
+    fn merges_extra_body_into_chat_request() {
+        let provider = OpenAiCompatible::builder("test")
+            .extra_body(BTreeMap::from([
+                ("reasoning_effort".to_owned(), json!("none")),
+                ("top_p".to_owned(), json!(0.8)),
+                ("stream_options".to_owned(), json!({"include_usage": false})),
+            ]))
+            .build()
+            .unwrap();
+        let request = ModelRequest {
+            messages: vec![Message::user("hello")],
+            tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
+            temperature: None,
+            max_tokens: None,
+        };
+
+        let body = provider.request_body(&request, true);
+
+        assert_eq!(body["reasoning_effort"], "none");
+        assert_eq!(body["top_p"], 0.8);
+        assert_eq!(body["stream_options"]["include_usage"], false);
     }
 
     #[test]

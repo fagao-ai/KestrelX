@@ -7,8 +7,12 @@
     "api_version": "2023-06-01",
     "context_window": 200000,
     "timeout_seconds": 120,
-    "headers": {
+    "extra_headers": {
       "X-Kestrel-Test": "provider-fixture"
+    },
+    "extra_body": {
+      "top_p": 0.8,
+      "thinking": {"type": "disabled"}
     }
   }
 }

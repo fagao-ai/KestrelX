@@ -12,7 +12,8 @@ use crate::{
     Result, Role, ToolSpec, Usage,
     provider::{
         build_http_client, decode_tool_arguments, ensure_success, insert_extra_headers,
-        json_response, model_error, read_sse, resolve_endpoint, validate_provider_config,
+        json_response, merge_extra_body, model_error, read_sse, resolve_endpoint,
+        validate_provider_config,
     },
 };
 
@@ -26,6 +27,7 @@ pub struct OpenAiResponses {
     model: String,
     endpoint: String,
     context_window: Option<usize>,
+    extra_body: BTreeMap<String, Value>,
 }
 
 impl std::fmt::Debug for OpenAiResponses {
@@ -35,6 +37,7 @@ impl std::fmt::Debug for OpenAiResponses {
             .field("model", &self.model)
             .field("endpoint", &self.endpoint)
             .field("context_window", &self.context_window)
+            .field("extra_body", &self.extra_body.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
 }
@@ -57,7 +60,12 @@ impl OpenAiResponses {
         builder.build()
     }
 
-    fn request_body(request: &ModelRequest, model: &str, stream: bool) -> Value {
+    fn request_body(
+        request: &ModelRequest,
+        model: &str,
+        stream: bool,
+        extra_body: &BTreeMap<String, Value>,
+    ) -> Value {
         let mut body = Map::new();
         body.insert("model".to_owned(), Value::String(model.to_owned()));
         body.insert("stream".to_owned(), Value::Bool(stream));
@@ -89,6 +97,7 @@ impl OpenAiResponses {
                 json!(max_tokens.max(MIN_OUTPUT_TOKENS)),
             );
         }
+        merge_extra_body(&mut body, extra_body);
         Value::Object(body)
     }
 }
@@ -104,7 +113,7 @@ impl Model for OpenAiResponses {
     }
 
     async fn complete(&self, request: ModelRequest) -> Result<ModelResponse> {
-        let body = Self::request_body(&request, &self.model, false);
+        let body = Self::request_body(&request, &self.model, false, &self.extra_body);
         let response = self.client.post(&self.endpoint).json(&body).send().await?;
         let raw = json_response(response).await?;
         parse_response(&raw)
@@ -115,7 +124,7 @@ impl Model for OpenAiResponses {
         request: ModelRequest,
         on_delta: &(dyn Fn(ModelDelta) + Send + Sync),
     ) -> Result<ModelResponse> {
-        let body = Self::request_body(&request, &self.model, true);
+        let body = Self::request_body(&request, &self.model, true, &self.extra_body);
         let response = self.client.post(&self.endpoint).json(&body).send().await?;
         let response = ensure_success(response).await?;
 
@@ -133,6 +142,7 @@ pub struct OpenAiResponsesBuilder {
     context_window: Option<usize>,
     timeout: Duration,
     headers: BTreeMap<String, String>,
+    extra_body: BTreeMap<String, Value>,
 }
 
 impl OpenAiResponsesBuilder {
@@ -144,6 +154,7 @@ impl OpenAiResponsesBuilder {
             context_window: None,
             timeout: Duration::from_secs(120),
             headers: BTreeMap::new(),
+            extra_body: BTreeMap::new(),
         }
     }
 
@@ -177,6 +188,12 @@ impl OpenAiResponsesBuilder {
         self
     }
 
+    /// Merges extra JSON fields into every request body.
+    pub fn extra_body(mut self, extra_body: BTreeMap<String, Value>) -> Self {
+        self.extra_body = extra_body;
+        self
+    }
+
     /// Builds the provider.
     pub fn build(self) -> Result<OpenAiResponses> {
         validate_provider_config(&self.model, &self.base_url)?;
@@ -196,6 +213,7 @@ impl OpenAiResponsesBuilder {
             model: self.model,
             endpoint,
             context_window: self.context_window,
+            extra_body: self.extra_body,
         })
     }
 }
@@ -718,7 +736,7 @@ mod tests {
             temperature: Some(0.2),
             max_tokens: Some(123),
         };
-        let body = OpenAiResponses::request_body(&request, "test-model", false);
+        let body = OpenAiResponses::request_body(&request, "test-model", false, &BTreeMap::new());
         assert_eq!(body["instructions"], "Be concise.");
         assert_eq!(body["store"], false);
         assert_eq!(body["input"][1]["type"], "function_call");
@@ -726,6 +744,26 @@ mod tests {
         assert_eq!(body["input"][2]["type"], "function_call_output");
         assert_eq!(body["tools"][0]["name"], "echo");
         assert_eq!(body["max_output_tokens"], 123);
+    }
+
+    #[test]
+    fn merges_extra_body_into_responses_request() {
+        let request = ModelRequest {
+            messages: vec![Message::user("hello")],
+            tools: Vec::new(),
+            tool_choice: crate::ToolChoice::Auto,
+            temperature: None,
+            max_tokens: None,
+        };
+        let extra_body = BTreeMap::from([
+            ("reasoning".to_owned(), json!({"effort": "low"})),
+            ("top_p".to_owned(), json!(0.7)),
+        ]);
+
+        let body = OpenAiResponses::request_body(&request, "test-model", false, &extra_body);
+
+        assert_eq!(body["reasoning"]["effort"], "low");
+        assert_eq!(body["top_p"], 0.7);
     }
 
     #[test]
@@ -737,11 +775,11 @@ mod tests {
             temperature: None,
             max_tokens: Some(4),
         };
-        let body = OpenAiResponses::request_body(&request, "test-model", false);
+        let body = OpenAiResponses::request_body(&request, "test-model", false, &BTreeMap::new());
         assert_eq!(body["max_output_tokens"], 16);
 
         request.max_tokens = None;
-        let body = OpenAiResponses::request_body(&request, "test-model", false);
+        let body = OpenAiResponses::request_body(&request, "test-model", false, &BTreeMap::new());
         assert!(body.get("max_output_tokens").is_none());
     }
 
