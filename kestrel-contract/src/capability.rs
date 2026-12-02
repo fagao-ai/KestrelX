@@ -18,6 +18,8 @@ pub enum Capability {
     CustomModel,
     /// Incremental model output.
     Streaming,
+    /// Provider reasoning/thinking content and controls.
+    Reasoning,
     /// Built-in todo tools.
     Todo,
     /// Long-term memory and memory tools.
@@ -52,6 +54,7 @@ impl Capability {
             Self::Gemini => "gemini",
             Self::CustomModel => "custom_model",
             Self::Streaming => "streaming",
+            Self::Reasoning => "reasoning",
             Self::Todo => "todo",
             Self::Memory => "memory",
             Self::CompressionSliding => "compression_sliding",

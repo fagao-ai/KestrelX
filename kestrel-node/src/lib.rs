@@ -73,6 +73,7 @@ fn node_capabilities() -> CapabilitySet {
         Capability::Gemini,
         Capability::CustomModel,
         Capability::Streaming,
+        Capability::Reasoning,
         Capability::Todo,
         Capability::Memory,
         Capability::CompressionSliding,

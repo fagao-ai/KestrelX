@@ -50,6 +50,7 @@ pub(crate) fn capabilities() -> CapabilitySet {
         Capability::Gemini,
         Capability::CustomModel,
         Capability::Streaming,
+        Capability::Reasoning,
         Capability::Todo,
         Capability::Memory,
         Capability::CompressionSliding,

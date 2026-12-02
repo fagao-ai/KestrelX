@@ -60,15 +60,25 @@ config = {
     "provider": {
         "kind": "openai_chat",
         "model": "deepseek/deepseek-flash",
+        "top_p": 0.8,
+        "reasoning_effort": "high",
+        "reasoning": {
+            "enabled": True,
+            "effort": "high",
+            "summary": "auto",
+        },
+        "max_retries": 2,
         "extra_headers": {"X-Tenant": "acme"},
         "extra_body": {
-            "reasoning_effort": "none",
-            "thinking": {"type": "disabled"},
-            "top_p": 0.8,
+            "user": "acme",
         },
     },
 }
 ```
+
+Providers may return reasoning/thinking text. It is available on the assistant
+message as `output["message"]["reasoning"]`; streaming events use the
+`reasoning` delta type.
 
 The native run is blocking. In an async Python application, call it through
 `asyncio.to_thread` or your framework's equivalent worker mechanism.

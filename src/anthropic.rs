@@ -12,11 +12,11 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     ContentPart, Error, FinishReason, Message, Model, ModelDelta, ModelRequest, ModelResponse,
-    Result, Role, ToolSpec, Usage,
+    ReasoningConfig, Result, Role, ToolSpec, Usage,
     provider::{
-        build_http_client, ensure_success, insert_extra_headers, json_response, merge_extra_body,
-        model_error, object_tool_arguments, parse_data_url, read_sse, resolve_versioned_endpoint,
-        validate_provider_config,
+        build_http_client, effective_reasoning_effort, ensure_success, insert_extra_headers,
+        json_response, merge_extra_body, model_error, object_tool_arguments, parse_data_url,
+        read_sse, resolve_versioned_endpoint, send_with_retry, validate_provider_config,
     },
 };
 
@@ -30,9 +30,14 @@ pub struct Anthropic {
     client: Client,
     model: String,
     endpoint: String,
+    headers: HeaderMap,
     context_window: Option<usize>,
     default_max_tokens: u32,
     extra_body: BTreeMap<String, Value>,
+    top_p: Option<f32>,
+    reasoning_effort: Option<String>,
+    reasoning: Option<ReasoningConfig>,
+    max_retries: u32,
 }
 
 impl std::fmt::Debug for Anthropic {
@@ -41,9 +46,21 @@ impl std::fmt::Debug for Anthropic {
             .debug_struct("Anthropic")
             .field("model", &self.model)
             .field("endpoint", &self.endpoint)
+            .field(
+                "header_names",
+                &self
+                    .headers
+                    .keys()
+                    .map(|name| name.as_str())
+                    .collect::<Vec<_>>(),
+            )
             .field("context_window", &self.context_window)
             .field("default_max_tokens", &self.default_max_tokens)
             .field("extra_body", &self.extra_body.keys().collect::<Vec<_>>())
+            .field("top_p", &self.top_p)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("reasoning", &self.reasoning)
+            .field("max_retries", &self.max_retries)
             .finish_non_exhaustive()
     }
 }
@@ -97,6 +114,28 @@ impl Anthropic {
         if let Some(temperature) = request.temperature {
             body.insert("temperature".to_owned(), json!(temperature));
         }
+        if let Some(top_p) = self.top_p {
+            body.insert("top_p".to_owned(), json!(top_p));
+        }
+        let effort =
+            effective_reasoning_effort(self.reasoning_effort.as_deref(), self.reasoning.as_ref());
+        let enabled = self
+            .reasoning
+            .as_ref()
+            .and_then(|reasoning| reasoning.enabled);
+        let budget = self
+            .reasoning
+            .as_ref()
+            .and_then(|reasoning| reasoning.budget_tokens)
+            .unwrap_or(4_096);
+        if enabled == Some(false) || effort.as_deref() == Some("none") {
+            body.insert("thinking".to_owned(), json!({"type": "disabled"}));
+        } else if enabled == Some(true) || effort.is_some() {
+            body.insert(
+                "thinking".to_owned(),
+                json!({"type": "enabled", "budget_tokens": budget}),
+            );
+        }
         merge_extra_body(&mut body, &self.extra_body);
         Value::Object(body)
     }
@@ -114,7 +153,13 @@ impl Model for Anthropic {
 
     async fn complete(&self, request: ModelRequest) -> Result<ModelResponse> {
         let body = self.request_body(&request, false);
-        let response = self.client.post(&self.endpoint).json(&body).send().await?;
+        let request = self
+            .client
+            .post(&self.endpoint)
+            .headers(self.headers.clone())
+            .json(&body)
+            .build()?;
+        let response = send_with_retry(&self.client, request, self.max_retries).await?;
         let raw = json_response(response).await?;
         parse_response(&raw)
     }
@@ -125,7 +170,13 @@ impl Model for Anthropic {
         on_delta: &(dyn Fn(ModelDelta) + Send + Sync),
     ) -> Result<ModelResponse> {
         let body = self.request_body(&request, true);
-        let response = self.client.post(&self.endpoint).json(&body).send().await?;
+        let request = self
+            .client
+            .post(&self.endpoint)
+            .headers(self.headers.clone())
+            .json(&body)
+            .build()?;
+        let response = send_with_retry(&self.client, request, self.max_retries).await?;
         let response = ensure_success(response).await?;
 
         let mut stream = AnthropicStream::default();
@@ -145,6 +196,12 @@ pub struct AnthropicBuilder {
     headers: BTreeMap<String, String>,
     default_max_tokens: u32,
     extra_body: BTreeMap<String, Value>,
+    top_p: Option<f32>,
+    reasoning_effort: Option<String>,
+    reasoning: Option<ReasoningConfig>,
+    http_client: Option<Client>,
+    proxy_url: Option<String>,
+    max_retries: u32,
 }
 
 impl AnthropicBuilder {
@@ -159,6 +216,12 @@ impl AnthropicBuilder {
             headers: BTreeMap::new(),
             default_max_tokens: DEFAULT_MAX_TOKENS,
             extra_body: BTreeMap::new(),
+            top_p: None,
+            reasoning_effort: None,
+            reasoning: None,
+            http_client: None,
+            proxy_url: None,
+            max_retries: 2,
         }
     }
 
@@ -210,6 +273,42 @@ impl AnthropicBuilder {
         self
     }
 
+    /// Sets nucleus sampling.
+    pub fn top_p(mut self, top_p: f32) -> Self {
+        self.top_p = Some(top_p);
+        self
+    }
+
+    /// Sets a reasoning level; non-`none` values enable thinking.
+    pub fn reasoning_effort(mut self, effort: impl Into<String>) -> Self {
+        self.reasoning_effort = Some(effort.into());
+        self
+    }
+
+    /// Sets structured reasoning controls.
+    pub fn reasoning(mut self, reasoning: ReasoningConfig) -> Self {
+        self.reasoning = Some(reasoning);
+        self
+    }
+
+    /// Uses a caller-supplied HTTP client. Provider headers are still applied.
+    pub fn http_client(mut self, client: Client) -> Self {
+        self.http_client = Some(client);
+        self
+    }
+
+    /// Routes requests through an HTTP proxy.
+    pub fn proxy_url(mut self, proxy_url: impl Into<String>) -> Self {
+        self.proxy_url = Some(proxy_url.into());
+        self
+    }
+
+    /// Sets retries for retryable HTTP and connection failures.
+    pub fn max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
     /// Builds the provider.
     pub fn build(self) -> Result<Anthropic> {
         validate_provider_config(&self.model, &self.base_url)?;
@@ -228,16 +327,25 @@ impl AnthropicBuilder {
         );
         insert_extra_headers(&mut headers, self.headers)?;
 
-        let client = build_http_client(headers, self.timeout)?;
+        let client = if let Some(client) = self.http_client {
+            client
+        } else {
+            build_http_client(HeaderMap::new(), self.timeout, self.proxy_url.as_deref())?
+        };
         let endpoint =
             resolve_versioned_endpoint(&self.base_url, "/v1", "/messages", &["/messages"]);
         Ok(Anthropic {
             client,
             model: self.model,
             endpoint,
+            headers,
             context_window: self.context_window,
             default_max_tokens: self.default_max_tokens,
             extra_body: self.extra_body,
+            top_p: self.top_p,
+            reasoning_effort: self.reasoning_effort,
+            reasoning: self.reasoning,
+            max_retries: self.max_retries,
         })
     }
 }
@@ -251,6 +359,8 @@ impl std::fmt::Debug for AnthropicBuilder {
             .field("version", &self.version)
             .field("context_window", &self.context_window)
             .field("timeout", &self.timeout)
+            .field("proxy_url", &self.proxy_url.as_ref().map(|_| "[REDACTED]"))
+            .field("max_retries", &self.max_retries)
             .finish_non_exhaustive()
     }
 }
@@ -376,6 +486,7 @@ fn wire_tool_choice(choice: &crate::ToolChoice) -> Value {
 
 fn parse_response(raw: &Value) -> Result<ModelResponse> {
     let mut text = Vec::new();
+    let mut reasoning = Vec::new();
     let mut tool_calls = Vec::new();
     for block in raw
         .get("content")
@@ -406,6 +517,11 @@ fn parse_response(raw: &Value) -> Result<ModelResponse> {
                     ),
                 });
             }
+            Some("thinking") => {
+                if let Some(value) = block.get("thinking").and_then(Value::as_str) {
+                    reasoning.push(value.to_owned());
+                }
+            }
             _ => {}
         }
     }
@@ -418,6 +534,7 @@ fn parse_response(raw: &Value) -> Result<ModelResponse> {
             tool_calls,
             tool_call_id: None,
             name: None,
+            reasoning: (!reasoning.is_empty()).then(|| reasoning.join("\n")),
         },
         finish_reason: parse_finish_reason(raw.get("stop_reason").and_then(Value::as_str)),
         usage: parse_usage(raw.get("usage")),
@@ -495,6 +612,7 @@ fn update_token(usage: &Value, field: &str, target: &mut u32) {
 #[derive(Default)]
 struct AnthropicStream {
     text: String,
+    reasoning: String,
     tool_calls: BTreeMap<usize, AccumulatedToolCall>,
     whole_tool_inputs: BTreeSet<usize>,
     stop_reason: Option<String>,
@@ -574,6 +692,16 @@ impl AnthropicStream {
                                 arguments,
                             });
                         }
+                        Some("thinking") => {
+                            if let Some(text) = block.get("thinking").and_then(Value::as_str)
+                                && !text.is_empty()
+                            {
+                                self.reasoning.push_str(text);
+                                on_delta(ModelDelta::Reasoning {
+                                    text: text.to_owned(),
+                                });
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -591,6 +719,16 @@ impl AnthropicStream {
                             {
                                 self.text.push_str(text);
                                 on_delta(ModelDelta::Text {
+                                    text: text.to_owned(),
+                                });
+                            }
+                        }
+                        Some("thinking_delta") => {
+                            if let Some(text) = delta.get("thinking").and_then(Value::as_str)
+                                && !text.is_empty()
+                            {
+                                self.reasoning.push_str(text);
+                                on_delta(ModelDelta::Reasoning {
                                     text: text.to_owned(),
                                 });
                             }
@@ -679,6 +817,7 @@ impl AnthropicStream {
                 tool_calls,
                 tool_call_id: None,
                 name: None,
+                reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
             },
             finish_reason: parse_finish_reason(self.stop_reason.as_deref()),
             usage: Usage {
@@ -774,6 +913,30 @@ mod tests {
     }
 
     #[test]
+    fn encodes_formal_reasoning_disable() {
+        let request = ModelRequest {
+            messages: vec![Message::user("hello")],
+            tools: Vec::new(),
+            tool_choice: crate::ToolChoice::Auto,
+            temperature: None,
+            max_tokens: None,
+        };
+        let provider = Anthropic::builder("claude-test")
+            .api_key("test")
+            .reasoning(ReasoningConfig {
+                enabled: Some(false),
+                effort: None,
+                summary: None,
+                budget_tokens: None,
+            })
+            .build()
+            .unwrap();
+
+        let body = provider.request_body(&request, false);
+        assert_eq!(body["thinking"]["type"], "disabled");
+    }
+
+    #[test]
     fn normalizes_anthropic_base_url_and_data_url_images() {
         let provider = Anthropic::builder("claude-test")
             .base_url("https://api.anthropic.com")
@@ -828,12 +991,32 @@ mod tests {
     }
 
     #[test]
+    fn parses_anthropic_thinking_blocks() {
+        let raw = json!({
+            "content": [
+                {"type": "thinking", "thinking": "private thought"},
+                {"type": "text", "text": "hello"}
+            ],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 2}
+        });
+        let response = parse_response(&raw).unwrap();
+        assert_eq!(
+            response.message.reasoning.as_deref(),
+            Some("private thought")
+        );
+        assert_eq!(response.message.text(), "hello");
+    }
+
+    #[test]
     fn assembles_anthropic_stream() {
         let deltas = Mutex::new(Vec::new());
         let on_delta = |delta| deltas.lock().unwrap().push(delta);
         let mut stream = AnthropicStream::default();
         for data in [
             r#"{"type":"message_start","message":{"model":"claude-test","usage":{"input_tokens":9}}}"#,
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"thinking_delta","thinking":"thought"}}"#,
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hel"}}"#,
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}}"#,
@@ -850,6 +1033,7 @@ mod tests {
         );
         let response = stream.finish("fallback").unwrap();
         assert_eq!(response.message.text(), "hello");
+        assert_eq!(response.message.reasoning.as_deref(), Some("thought"));
         assert_eq!(
             response.message.tool_calls[0].arguments,
             json!({ "text": "hi" })

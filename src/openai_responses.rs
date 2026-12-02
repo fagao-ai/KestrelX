@@ -9,11 +9,11 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     ContentPart, Error, FinishReason, Message, Model, ModelDelta, ModelRequest, ModelResponse,
-    Result, Role, ToolSpec, Usage,
+    ReasoningConfig, Result, Role, ToolSpec, Usage,
     provider::{
-        build_http_client, decode_tool_arguments, ensure_success, insert_extra_headers,
-        json_response, merge_extra_body, model_error, read_sse, resolve_endpoint,
-        validate_provider_config,
+        build_http_client, decode_tool_arguments, effective_reasoning_effort, ensure_success,
+        insert_extra_headers, json_response, merge_extra_body, model_error, read_sse,
+        resolve_endpoint, send_with_retry, validate_provider_config,
     },
 };
 
@@ -26,8 +26,13 @@ pub struct OpenAiResponses {
     client: Client,
     model: String,
     endpoint: String,
+    headers: HeaderMap,
     context_window: Option<usize>,
     extra_body: BTreeMap<String, Value>,
+    top_p: Option<f32>,
+    reasoning_effort: Option<String>,
+    reasoning: Option<ReasoningConfig>,
+    max_retries: u32,
 }
 
 impl std::fmt::Debug for OpenAiResponses {
@@ -36,8 +41,20 @@ impl std::fmt::Debug for OpenAiResponses {
             .debug_struct("OpenAiResponses")
             .field("model", &self.model)
             .field("endpoint", &self.endpoint)
+            .field(
+                "header_names",
+                &self
+                    .headers
+                    .keys()
+                    .map(|name| name.as_str())
+                    .collect::<Vec<_>>(),
+            )
             .field("context_window", &self.context_window)
             .field("extra_body", &self.extra_body.keys().collect::<Vec<_>>())
+            .field("top_p", &self.top_p)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("reasoning", &self.reasoning)
+            .field("max_retries", &self.max_retries)
             .finish_non_exhaustive()
     }
 }
@@ -65,6 +82,9 @@ impl OpenAiResponses {
         model: &str,
         stream: bool,
         extra_body: &BTreeMap<String, Value>,
+        top_p: Option<f32>,
+        reasoning_effort: Option<&str>,
+        reasoning: Option<&ReasoningConfig>,
     ) -> Value {
         let mut body = Map::new();
         body.insert("model".to_owned(), Value::String(model.to_owned()));
@@ -97,6 +117,21 @@ impl OpenAiResponses {
                 json!(max_tokens.max(MIN_OUTPUT_TOKENS)),
             );
         }
+        if let Some(top_p) = top_p {
+            body.insert("top_p".to_owned(), json!(top_p));
+        }
+        let effort = effective_reasoning_effort(reasoning_effort, reasoning);
+        let summary = reasoning.and_then(|reasoning| reasoning.summary.clone());
+        if effort.is_some() || summary.is_some() {
+            let mut value = Map::new();
+            if let Some(effort) = effort {
+                value.insert("effort".to_owned(), json!(effort));
+            }
+            if let Some(summary) = summary {
+                value.insert("summary".to_owned(), json!(summary));
+            }
+            body.insert("reasoning".to_owned(), Value::Object(value));
+        }
         merge_extra_body(&mut body, extra_body);
         Value::Object(body)
     }
@@ -113,8 +148,22 @@ impl Model for OpenAiResponses {
     }
 
     async fn complete(&self, request: ModelRequest) -> Result<ModelResponse> {
-        let body = Self::request_body(&request, &self.model, false, &self.extra_body);
-        let response = self.client.post(&self.endpoint).json(&body).send().await?;
+        let body = Self::request_body(
+            &request,
+            &self.model,
+            false,
+            &self.extra_body,
+            self.top_p,
+            self.reasoning_effort.as_deref(),
+            self.reasoning.as_ref(),
+        );
+        let request = self
+            .client
+            .post(&self.endpoint)
+            .headers(self.headers.clone())
+            .json(&body)
+            .build()?;
+        let response = send_with_retry(&self.client, request, self.max_retries).await?;
         let raw = json_response(response).await?;
         parse_response(&raw)
     }
@@ -124,8 +173,22 @@ impl Model for OpenAiResponses {
         request: ModelRequest,
         on_delta: &(dyn Fn(ModelDelta) + Send + Sync),
     ) -> Result<ModelResponse> {
-        let body = Self::request_body(&request, &self.model, true, &self.extra_body);
-        let response = self.client.post(&self.endpoint).json(&body).send().await?;
+        let body = Self::request_body(
+            &request,
+            &self.model,
+            true,
+            &self.extra_body,
+            self.top_p,
+            self.reasoning_effort.as_deref(),
+            self.reasoning.as_ref(),
+        );
+        let request = self
+            .client
+            .post(&self.endpoint)
+            .headers(self.headers.clone())
+            .json(&body)
+            .build()?;
+        let response = send_with_retry(&self.client, request, self.max_retries).await?;
         let response = ensure_success(response).await?;
 
         let mut stream = ResponsesStream::default();
@@ -143,6 +206,12 @@ pub struct OpenAiResponsesBuilder {
     timeout: Duration,
     headers: BTreeMap<String, String>,
     extra_body: BTreeMap<String, Value>,
+    top_p: Option<f32>,
+    reasoning_effort: Option<String>,
+    reasoning: Option<ReasoningConfig>,
+    http_client: Option<Client>,
+    proxy_url: Option<String>,
+    max_retries: u32,
 }
 
 impl OpenAiResponsesBuilder {
@@ -155,6 +224,12 @@ impl OpenAiResponsesBuilder {
             timeout: Duration::from_secs(120),
             headers: BTreeMap::new(),
             extra_body: BTreeMap::new(),
+            top_p: None,
+            reasoning_effort: None,
+            reasoning: None,
+            http_client: None,
+            proxy_url: None,
+            max_retries: 2,
         }
     }
 
@@ -194,6 +269,42 @@ impl OpenAiResponsesBuilder {
         self
     }
 
+    /// Sets nucleus sampling.
+    pub fn top_p(mut self, top_p: f32) -> Self {
+        self.top_p = Some(top_p);
+        self
+    }
+
+    /// Sets the provider reasoning level.
+    pub fn reasoning_effort(mut self, effort: impl Into<String>) -> Self {
+        self.reasoning_effort = Some(effort.into());
+        self
+    }
+
+    /// Sets structured reasoning controls.
+    pub fn reasoning(mut self, reasoning: ReasoningConfig) -> Self {
+        self.reasoning = Some(reasoning);
+        self
+    }
+
+    /// Uses a caller-supplied HTTP client. Provider headers are still applied.
+    pub fn http_client(mut self, client: Client) -> Self {
+        self.http_client = Some(client);
+        self
+    }
+
+    /// Routes requests through an HTTP proxy.
+    pub fn proxy_url(mut self, proxy_url: impl Into<String>) -> Self {
+        self.proxy_url = Some(proxy_url.into());
+        self
+    }
+
+    /// Sets retries for retryable HTTP and connection failures.
+    pub fn max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
     /// Builds the provider.
     pub fn build(self) -> Result<OpenAiResponses> {
         validate_provider_config(&self.model, &self.base_url)?;
@@ -206,14 +317,23 @@ impl OpenAiResponsesBuilder {
         }
         insert_extra_headers(&mut headers, self.headers)?;
 
-        let client = build_http_client(headers, self.timeout)?;
+        let client = if let Some(client) = self.http_client {
+            client
+        } else {
+            build_http_client(HeaderMap::new(), self.timeout, self.proxy_url.as_deref())?
+        };
         let endpoint = resolve_endpoint(&self.base_url, "/responses", &["/responses"]);
         Ok(OpenAiResponses {
             client,
             model: self.model,
             endpoint,
+            headers,
             context_window: self.context_window,
             extra_body: self.extra_body,
+            top_p: self.top_p,
+            reasoning_effort: self.reasoning_effort,
+            reasoning: self.reasoning,
+            max_retries: self.max_retries,
         })
     }
 }
@@ -226,6 +346,8 @@ impl std::fmt::Debug for OpenAiResponsesBuilder {
             .field("base_url", &self.base_url)
             .field("context_window", &self.context_window)
             .field("timeout", &self.timeout)
+            .field("proxy_url", &self.proxy_url.as_ref().map(|_| "[REDACTED]"))
+            .field("max_retries", &self.max_retries)
             .finish_non_exhaustive()
     }
 }
@@ -337,6 +459,7 @@ fn parse_response(raw: &Value) -> Result<ModelResponse> {
         .cloned()
         .unwrap_or_default();
     let mut text = String::new();
+    let mut reasoning_text = String::new();
     let mut tool_calls = Vec::new();
     for item in output {
         match item.get("type").and_then(Value::as_str) {
@@ -380,6 +503,22 @@ fn parse_response(raw: &Value) -> Result<ModelResponse> {
                     arguments,
                 });
             }
+            Some("reasoning") => {
+                for part in item
+                    .get("summary")
+                    .or_else(|| item.get("content"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        if !reasoning_text.is_empty() {
+                            reasoning_text.push('\n');
+                        }
+                        reasoning_text.push_str(text);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -392,6 +531,7 @@ fn parse_response(raw: &Value) -> Result<ModelResponse> {
             tool_calls,
             tool_call_id: None,
             name: None,
+            reasoning: (!reasoning_text.is_empty()).then_some(reasoning_text),
         },
         finish_reason: finish_reason(raw),
         usage: parse_usage(raw.get("usage")),
@@ -471,6 +611,7 @@ fn parse_usage(usage: Option<&Value>) -> Usage {
 #[derive(Default)]
 struct ResponsesStream {
     text: String,
+    reasoning: String,
     tool_calls: BTreeMap<usize, AccumulatedToolCall>,
     final_response: Option<Value>,
     terminal: bool,
@@ -500,6 +641,16 @@ impl ResponsesStream {
                 {
                     self.text.push_str(text);
                     on_delta(ModelDelta::Text {
+                        text: text.to_owned(),
+                    });
+                }
+            }
+            Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => {
+                if let Some(text) = value.get("delta").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    self.reasoning.push_str(text);
+                    on_delta(ModelDelta::Reasoning {
                         text: text.to_owned(),
                     });
                 }
@@ -678,6 +829,9 @@ impl ResponsesStream {
         if parsed.message.tool_calls.is_empty() && !self.tool_calls.is_empty() {
             parsed.message.tool_calls = assembled_tool_calls(self.tool_calls);
         }
+        if parsed.message.reasoning.is_none() && !self.reasoning.is_empty() {
+            parsed.message.reasoning = Some(self.reasoning);
+        }
         if !parsed.message.tool_calls.is_empty() && parsed.finish_reason == FinishReason::Stop {
             parsed.finish_reason = FinishReason::ToolCalls;
         }
@@ -736,7 +890,15 @@ mod tests {
             temperature: Some(0.2),
             max_tokens: Some(123),
         };
-        let body = OpenAiResponses::request_body(&request, "test-model", false, &BTreeMap::new());
+        let body = OpenAiResponses::request_body(
+            &request,
+            "test-model",
+            false,
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+        );
         assert_eq!(body["instructions"], "Be concise.");
         assert_eq!(body["store"], false);
         assert_eq!(body["input"][1]["type"], "function_call");
@@ -760,10 +922,49 @@ mod tests {
             ("top_p".to_owned(), json!(0.7)),
         ]);
 
-        let body = OpenAiResponses::request_body(&request, "test-model", false, &extra_body);
+        let body = OpenAiResponses::request_body(
+            &request,
+            "test-model",
+            false,
+            &extra_body,
+            None,
+            None,
+            None,
+        );
 
         assert_eq!(body["reasoning"]["effort"], "low");
         assert_eq!(body["top_p"], 0.7);
+    }
+
+    #[test]
+    fn encodes_formal_reasoning_options() {
+        let request = ModelRequest {
+            messages: vec![Message::user("hello")],
+            tools: Vec::new(),
+            tool_choice: crate::ToolChoice::Auto,
+            temperature: None,
+            max_tokens: None,
+        };
+        let reasoning = ReasoningConfig {
+            enabled: Some(true),
+            effort: Some("high".to_owned()),
+            summary: Some("auto".to_owned()),
+            budget_tokens: None,
+        };
+
+        let body = OpenAiResponses::request_body(
+            &request,
+            "test-model",
+            false,
+            &BTreeMap::new(),
+            Some(0.6),
+            None,
+            Some(&reasoning),
+        );
+
+        assert!((body["top_p"].as_f64().unwrap() - 0.6).abs() < 1e-6);
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["reasoning"]["summary"], "auto");
     }
 
     #[test]
@@ -775,11 +976,27 @@ mod tests {
             temperature: None,
             max_tokens: Some(4),
         };
-        let body = OpenAiResponses::request_body(&request, "test-model", false, &BTreeMap::new());
+        let body = OpenAiResponses::request_body(
+            &request,
+            "test-model",
+            false,
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+        );
         assert_eq!(body["max_output_tokens"], 16);
 
         request.max_tokens = None;
-        let body = OpenAiResponses::request_body(&request, "test-model", false, &BTreeMap::new());
+        let body = OpenAiResponses::request_body(
+            &request,
+            "test-model",
+            false,
+            &BTreeMap::new(),
+            None,
+            None,
+            None,
+        );
         assert!(body.get("max_output_tokens").is_none());
     }
 
@@ -811,11 +1028,39 @@ mod tests {
     }
 
     #[test]
+    fn parses_reasoning_summary_output() {
+        let raw = json!({
+            "status": "completed",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "private thought"}]
+                },
+                {
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "hello"}]
+                }
+            ]
+        });
+        let response = parse_response(&raw).unwrap();
+        assert_eq!(
+            response.message.reasoning.as_deref(),
+            Some("private thought")
+        );
+    }
+
+    #[test]
     fn assembles_responses_stream() {
         let deltas = Mutex::new(Vec::new());
         let on_delta = |delta| deltas.lock().unwrap().push(delta);
         let mut stream = ResponsesStream::default();
 
+        stream
+            .consume(
+                r#"{"type":"response.reasoning_summary_text.delta","delta":"thought"}"#,
+                &on_delta,
+            )
+            .unwrap();
         stream
             .consume(
                 r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call-1","name":"echo"}}"#,
@@ -843,6 +1088,7 @@ mod tests {
 
         let response = stream.finish("fallback").unwrap();
         assert_eq!(response.message.text(), "done");
+        assert_eq!(response.message.reasoning.as_deref(), Some("thought"));
         assert_eq!(
             response.message.tool_calls[0].arguments,
             json!({ "text": "hi" })
@@ -852,6 +1098,7 @@ mod tests {
         assert!(matches!(
             deltas.lock().unwrap().as_slice(),
             [
+                ModelDelta::Reasoning { .. },
                 ModelDelta::ToolCall { .. },
                 ModelDelta::ToolCall {
                     arguments: Some(_),

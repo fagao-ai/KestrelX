@@ -7,6 +7,15 @@
     "api_version": "2023-06-01",
     "context_window": 200000,
     "timeout_seconds": 120,
+    "top_p": 0.8,
+    "reasoning_effort": "high",
+    "reasoning": {
+      "enabled": true,
+      "effort": "xhigh",
+      "summary": "auto",
+      "budget_tokens": 4096
+    },
+    "max_retries": 3,
     "extra_headers": {
       "X-Kestrel-Test": "provider-fixture"
     },

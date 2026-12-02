@@ -1,12 +1,12 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use reqwest::{
-    Client, Response, StatusCode,
+    Client, Request, Response, StatusCode,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
 use serde_json::{Map, Value};
 
-use crate::{Error, Result};
+use crate::{Error, ReasoningConfig, Result};
 
 pub(crate) fn provider_http_error(status: StatusCode, body: &[u8]) -> Error {
     let body = String::from_utf8_lossy(body);
@@ -133,11 +133,81 @@ fn merge_object(target: &mut Map<String, Value>, source: &Map<String, Value>) {
     }
 }
 
-pub(crate) fn build_http_client(headers: HeaderMap, timeout: Duration) -> Result<Client> {
-    Ok(Client::builder()
-        .default_headers(headers)
-        .timeout(timeout)
-        .build()?)
+pub(crate) fn effective_reasoning_effort(
+    explicit: Option<&str>,
+    reasoning: Option<&ReasoningConfig>,
+) -> Option<String> {
+    if reasoning.and_then(|reasoning| reasoning.enabled) == Some(false) {
+        return Some("none".to_owned());
+    }
+    reasoning
+        .and_then(|reasoning| reasoning.effort.clone())
+        .or_else(|| explicit.map(ToOwned::to_owned))
+}
+
+pub(crate) fn build_http_client(
+    headers: HeaderMap,
+    timeout: Duration,
+    proxy_url: Option<&str>,
+) -> Result<Client> {
+    let mut builder = Client::builder().default_headers(headers).timeout(timeout);
+    if let Some(proxy_url) = proxy_url {
+        builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
+    }
+    Ok(builder.build()?)
+}
+
+pub(crate) async fn send_with_retry(
+    client: &Client,
+    request: Request,
+    max_retries: u32,
+) -> Result<Response> {
+    let mut attempt = 0u32;
+    loop {
+        let current = request
+            .try_clone()
+            .ok_or_else(|| Error::Configuration("provider request cannot be cloned".to_owned()))?;
+        match client.execute(current).await {
+            Ok(response) if attempt < max_retries && retryable_status(response.status()) => {
+                let delay = retry_delay(&response, attempt);
+                drop(response);
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
+            Ok(response) => return Ok(response),
+            Err(error) if attempt < max_retries && (error.is_timeout() || error.is_connect()) => {
+                tokio::time::sleep(retry_backoff(attempt)).await;
+                attempt += 1;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn retryable_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn retry_delay(response: &Response, attempt: u32) -> Duration {
+    response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|seconds| Duration::from_secs(seconds.min(30)))
+        .unwrap_or_else(|| retry_backoff(attempt))
+}
+
+fn retry_backoff(attempt: u32) -> Duration {
+    Duration::from_millis(200u64.saturating_mul(1u64 << attempt.min(4)))
 }
 
 #[cfg(any(feature = "openai", test))]
@@ -324,6 +394,15 @@ mod tests {
         let body = br#"{"error":{"code":"rate_limit","message":"too many tokens per minute"}}"#;
         let error = provider_http_error(StatusCode::TOO_MANY_REQUESTS, body);
         assert!(matches!(error, Error::Provider { status: 429, .. }));
+    }
+
+    #[test]
+    fn classifies_retryable_statuses() {
+        assert!(retryable_status(StatusCode::TOO_MANY_REQUESTS));
+        assert!(retryable_status(StatusCode::BAD_GATEWAY));
+        assert!(retryable_status(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(!retryable_status(StatusCode::UNAUTHORIZED));
+        assert!(!retryable_status(StatusCode::BAD_REQUEST));
     }
 
     #[test]

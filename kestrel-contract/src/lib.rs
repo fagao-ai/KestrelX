@@ -14,7 +14,7 @@ pub use config::{
     OpenAiSettings, SkillsSettings, SubagentSettings,
 };
 pub use error::ContractError;
-pub use kestrel::{ProviderConfig, ProviderKind};
+pub use kestrel::{ProviderConfig, ProviderKind, ReasoningConfig};
 
 /// Current configuration schema version.
 pub const SCHEMA_VERSION: u32 = 2;

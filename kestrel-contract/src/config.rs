@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use kestrel::{
-    MemoryCategory, MemoryOptions, ProviderConfig, ProviderKind, ToolChoice, ToolConcurrency,
+    MemoryCategory, MemoryOptions, ProviderConfig, ProviderKind, ReasoningConfig, ToolChoice,
+    ToolConcurrency,
 };
 use serde::{Deserialize, Serialize};
 
@@ -240,6 +241,11 @@ impl AgentConfig {
             context_window: self.openai.context_window,
             timeout_seconds: self.openai.timeout_seconds,
             stream_usage: self.openai.stream_usage,
+            top_p: self.openai.top_p,
+            reasoning_effort: self.openai.reasoning_effort.clone(),
+            reasoning: self.openai.reasoning.clone(),
+            max_retries: self.openai.max_retries,
+            proxy_url: self.openai.proxy_url.clone(),
             headers: self.openai.headers.clone(),
             extra_body: self.openai.extra_body.clone(),
         })
@@ -400,7 +406,7 @@ fn invalid(message: &str) -> ContractError {
 }
 
 /// OpenAI-compatible provider settings.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OpenAiSettings {
     /// Model name.
@@ -415,11 +421,41 @@ pub struct OpenAiSettings {
     pub timeout_seconds: Option<u64>,
     /// Request usage in streamed responses.
     pub stream_usage: Option<bool>,
+    /// Nucleus sampling probability mass.
+    pub top_p: Option<f32>,
+    /// Shortcut for reasoning effort.
+    pub reasoning_effort: Option<String>,
+    /// Structured reasoning controls.
+    pub reasoning: Option<ReasoningConfig>,
+    /// Maximum retries for retryable HTTP failures.
+    pub max_retries: u32,
+    /// Optional HTTP proxy URL.
+    pub proxy_url: Option<String>,
     /// Additional HTTP headers. `extra_headers` is accepted as an alias.
     #[serde(alias = "extra_headers")]
     pub headers: BTreeMap<String, String>,
     /// Extra JSON fields merged into the request body.
     pub extra_body: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for OpenAiSettings {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            api_key: None,
+            base_url: None,
+            context_window: None,
+            timeout_seconds: None,
+            stream_usage: None,
+            top_p: None,
+            reasoning_effort: None,
+            reasoning: None,
+            max_retries: 2,
+            proxy_url: None,
+            headers: BTreeMap::new(),
+            extra_body: BTreeMap::new(),
+        }
+    }
 }
 
 /// Long-term memory settings.
@@ -584,6 +620,7 @@ mod tests {
             Capability::Gemini,
             Capability::CustomModel,
             Capability::Streaming,
+            Capability::Reasoning,
             Capability::Todo,
             Capability::Memory,
             Capability::CompressionSliding,
@@ -632,6 +669,9 @@ mod tests {
         config.validate(false, &all_capabilities()).unwrap();
         let provider = config.provider_config();
         assert_eq!(provider.kind, ProviderKind::Anthropic);
+        assert_eq!(provider.top_p, Some(0.8));
+        assert_eq!(provider.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(provider.max_retries, 3);
         assert_eq!(provider.headers["X-Kestrel-Test"], "provider-fixture");
         assert_eq!(provider.extra_body["top_p"], 0.8);
         assert!(
@@ -648,6 +688,9 @@ mod tests {
                 "schema_version": 2,
                 "openai": {
                     "model": "test",
+                    "top_p": 0.7,
+                    "reasoning_effort": "high",
+                    "max_retries": 4,
                     "extra_headers": {"X-Test": "yes"},
                     "extra_body": {"reasoning_effort": "none"}
                 }
@@ -656,6 +699,9 @@ mod tests {
         .unwrap();
         config.validate(false, &all_capabilities()).unwrap();
         let provider = config.provider_config();
+        assert_eq!(provider.top_p, Some(0.7));
+        assert_eq!(provider.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(provider.max_retries, 4);
         assert_eq!(provider.headers["X-Test"], "yes");
         assert_eq!(provider.extra_body["reasoning_effort"], "none");
     }

@@ -8,6 +8,11 @@ use crate::{FinishReason, Message, Result, ToolSpec, Usage};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ModelDelta {
+    /// A reasoning / thinking fragment.
+    Reasoning {
+        /// Incremental reasoning text to append.
+        text: String,
+    },
     /// A text fragment. Fragments may be characters, tokens, or larger chunks.
     Text {
         /// Incremental text to append.

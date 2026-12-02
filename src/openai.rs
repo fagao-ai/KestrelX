@@ -10,11 +10,11 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     ContentPart, Error, FinishReason, Message, Model, ModelDelta, ModelRequest, ModelResponse,
-    Result, Role, ToolSpec, Usage,
+    ReasoningConfig, Result, Role, ToolSpec, Usage,
     provider::{
-        build_http_client, decode_tool_arguments, ensure_success, insert_extra_headers,
-        json_response, merge_extra_body, model_error, read_sse, resolve_endpoint,
-        validate_provider_config,
+        build_http_client, decode_tool_arguments, effective_reasoning_effort, ensure_success,
+        insert_extra_headers, json_response, merge_extra_body, model_error, read_sse,
+        resolve_endpoint, send_with_retry, validate_provider_config,
     },
 };
 
@@ -30,9 +30,14 @@ pub struct OpenAiCompatible {
     client: Client,
     model: String,
     endpoint: String,
+    headers: HeaderMap,
     context_window: Option<usize>,
     include_stream_usage: bool,
     extra_body: BTreeMap<String, Value>,
+    top_p: Option<f32>,
+    reasoning_effort: Option<String>,
+    reasoning: Option<ReasoningConfig>,
+    max_retries: u32,
 }
 
 impl std::fmt::Debug for OpenAiCompatible {
@@ -41,9 +46,21 @@ impl std::fmt::Debug for OpenAiCompatible {
             .debug_struct("OpenAiCompatible")
             .field("model", &self.model)
             .field("endpoint", &self.endpoint)
+            .field(
+                "header_names",
+                &self
+                    .headers
+                    .keys()
+                    .map(|name| name.as_str())
+                    .collect::<Vec<_>>(),
+            )
             .field("context_window", &self.context_window)
             .field("include_stream_usage", &self.include_stream_usage)
             .field("extra_body", &self.extra_body.keys().collect::<Vec<_>>())
+            .field("top_p", &self.top_p)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("reasoning", &self.reasoning)
+            .field("max_retries", &self.max_retries)
             .finish_non_exhaustive()
     }
 }
@@ -99,6 +116,14 @@ impl OpenAiCompatible {
         if let Some(max_tokens) = request.max_tokens {
             body.insert("max_tokens".to_owned(), json!(max_tokens));
         }
+        if let Some(top_p) = self.top_p {
+            body.insert("top_p".to_owned(), json!(top_p));
+        }
+        if let Some(effort) =
+            effective_reasoning_effort(self.reasoning_effort.as_deref(), self.reasoning.as_ref())
+        {
+            body.insert("reasoning_effort".to_owned(), json!(effort));
+        }
         merge_extra_body(&mut body, &self.extra_body);
         Value::Object(body)
     }
@@ -116,7 +141,13 @@ impl Model for OpenAiCompatible {
 
     async fn complete(&self, request: ModelRequest) -> Result<ModelResponse> {
         let body = self.request_body(&request, false);
-        let response = self.client.post(&self.endpoint).json(&body).send().await?;
+        let request = self
+            .client
+            .post(&self.endpoint)
+            .headers(self.headers.clone())
+            .json(&body)
+            .build()?;
+        let response = send_with_retry(&self.client, request, self.max_retries).await?;
         let raw = json_response(response).await?;
         let parsed: ChatResponse = serde_json::from_value(raw.clone())?;
         let choice = parsed.choices.into_iter().next().ok_or_else(|| {
@@ -144,6 +175,12 @@ impl Model for OpenAiCompatible {
             tool_calls,
             tool_call_id: None,
             name: None,
+            reasoning: parse_reasoning_content(
+                choice
+                    .message
+                    .reasoning_content
+                    .or(choice.message.reasoning),
+            ),
         };
 
         Ok(ModelResponse {
@@ -161,7 +198,13 @@ impl Model for OpenAiCompatible {
         on_delta: &(dyn Fn(ModelDelta) + Send + Sync),
     ) -> Result<ModelResponse> {
         let body = self.request_body(&request, true);
-        let response = self.client.post(&self.endpoint).json(&body).send().await?;
+        let request = self
+            .client
+            .post(&self.endpoint)
+            .headers(self.headers.clone())
+            .json(&body)
+            .build()?;
+        let response = send_with_retry(&self.client, request, self.max_retries).await?;
         let response = ensure_success(response).await?;
 
         let mut accumulator = StreamAccumulator::default();
@@ -195,6 +238,12 @@ pub struct OpenAiCompatibleBuilder {
     headers: BTreeMap<String, String>,
     include_stream_usage: bool,
     extra_body: BTreeMap<String, Value>,
+    top_p: Option<f32>,
+    reasoning_effort: Option<String>,
+    reasoning: Option<ReasoningConfig>,
+    http_client: Option<Client>,
+    proxy_url: Option<String>,
+    max_retries: u32,
 }
 
 impl OpenAiCompatibleBuilder {
@@ -208,6 +257,12 @@ impl OpenAiCompatibleBuilder {
             headers: BTreeMap::new(),
             include_stream_usage: true,
             extra_body: BTreeMap::new(),
+            top_p: None,
+            reasoning_effort: None,
+            reasoning: None,
+            http_client: None,
+            proxy_url: None,
+            max_retries: 2,
         }
     }
 
@@ -253,6 +308,42 @@ impl OpenAiCompatibleBuilder {
         self
     }
 
+    /// Sets nucleus sampling.
+    pub fn top_p(mut self, top_p: f32) -> Self {
+        self.top_p = Some(top_p);
+        self
+    }
+
+    /// Sets the provider reasoning level.
+    pub fn reasoning_effort(mut self, effort: impl Into<String>) -> Self {
+        self.reasoning_effort = Some(effort.into());
+        self
+    }
+
+    /// Sets structured reasoning controls.
+    pub fn reasoning(mut self, reasoning: ReasoningConfig) -> Self {
+        self.reasoning = Some(reasoning);
+        self
+    }
+
+    /// Uses a caller-supplied HTTP client. Provider headers are still applied.
+    pub fn http_client(mut self, client: Client) -> Self {
+        self.http_client = Some(client);
+        self
+    }
+
+    /// Routes requests through an HTTP proxy.
+    pub fn proxy_url(mut self, proxy_url: impl Into<String>) -> Self {
+        self.proxy_url = Some(proxy_url.into());
+        self
+    }
+
+    /// Sets retries for retryable HTTP and connection failures.
+    pub fn max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
     /// Builds the provider.
     pub fn build(self) -> Result<OpenAiCompatible> {
         validate_provider_config(&self.model, &self.base_url)?;
@@ -265,7 +356,11 @@ impl OpenAiCompatibleBuilder {
         }
         insert_extra_headers(&mut headers, self.headers)?;
 
-        let client = build_http_client(headers, self.timeout)?;
+        let client = if let Some(client) = self.http_client {
+            client
+        } else {
+            build_http_client(HeaderMap::new(), self.timeout, self.proxy_url.as_deref())?
+        };
         let endpoint =
             resolve_endpoint(&self.base_url, "/chat/completions", &["/chat/completions"]);
 
@@ -273,9 +368,14 @@ impl OpenAiCompatibleBuilder {
             client,
             model: self.model,
             endpoint,
+            headers,
             context_window: self.context_window,
             include_stream_usage: self.include_stream_usage,
             extra_body: self.extra_body,
+            top_p: self.top_p,
+            reasoning_effort: self.reasoning_effort,
+            reasoning: self.reasoning,
+            max_retries: self.max_retries,
         })
     }
 }
@@ -288,6 +388,8 @@ impl std::fmt::Debug for OpenAiCompatibleBuilder {
             .field("base_url", &self.base_url)
             .field("context_window", &self.context_window)
             .field("timeout", &self.timeout)
+            .field("proxy_url", &self.proxy_url.as_ref().map(|_| "[REDACTED]"))
+            .field("max_retries", &self.max_retries)
             .finish_non_exhaustive()
     }
 }
@@ -416,6 +518,10 @@ struct Choice {
 struct WireAssistantMessage {
     content: Option<Value>,
     #[serde(default)]
+    reasoning_content: Option<Value>,
+    #[serde(default)]
+    reasoning: Option<Value>,
+    #[serde(default)]
     tool_calls: Option<Vec<WireToolCall>>,
 }
 
@@ -501,6 +607,7 @@ impl From<WireUsage> for Usage {
 #[derive(Default)]
 struct StreamAccumulator {
     text: String,
+    reasoning: String,
     tool_calls: BTreeMap<usize, AccumulatedToolCall>,
     finish_reason: Option<String>,
     usage: Option<WireUsage>,
@@ -530,6 +637,13 @@ impl StreamAccumulator {
                 if !text.is_empty() {
                     self.text.push_str(&text);
                     on_delta(ModelDelta::Text { text: text.clone() });
+                }
+            }
+            if let Some(reasoning) = choice.delta.reasoning_content.or(choice.delta.reasoning) {
+                let text = stream_text(reasoning);
+                if !text.is_empty() {
+                    self.reasoning.push_str(&text);
+                    on_delta(ModelDelta::Reasoning { text });
                 }
             }
             for fragment in choice.delta.tool_calls.unwrap_or_default() {
@@ -597,6 +711,7 @@ impl StreamAccumulator {
                 tool_calls,
                 tool_call_id: None,
                 name: None,
+                reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
             },
             finish_reason: parse_finish_reason(self.finish_reason.as_deref()),
             usage: self.usage.map(Into::into).unwrap_or_default(),
@@ -633,6 +748,10 @@ struct StreamChoice {
 struct StreamMessageDelta {
     content: Option<Value>,
     #[serde(default)]
+    reasoning_content: Option<Value>,
+    #[serde(default)]
+    reasoning: Option<Value>,
+    #[serde(default)]
     tool_calls: Option<Vec<StreamToolCall>>,
 }
 
@@ -662,6 +781,19 @@ fn stream_text(value: Value) -> String {
             .collect(),
         _ => String::new(),
     }
+}
+
+fn parse_reasoning_content(value: Option<Value>) -> Option<String> {
+    let text = match value? {
+        Value::String(text) => text,
+        Value::Array(parts) => parts
+            .into_iter()
+            .filter_map(|part| part.get("text")?.as_str().map(ToOwned::to_owned))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 #[cfg(test)]
@@ -728,6 +860,28 @@ mod tests {
     }
 
     #[test]
+    fn encodes_formal_top_p_and_reasoning_options() {
+        let provider = OpenAiCompatible::builder("test")
+            .top_p(0.7)
+            .reasoning_effort("high")
+            .max_retries(3)
+            .build()
+            .unwrap();
+        let request = ModelRequest {
+            messages: vec![Message::user("hello")],
+            tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
+            temperature: None,
+            max_tokens: None,
+        };
+
+        let body = provider.request_body(&request, false);
+
+        assert!((body["top_p"].as_f64().unwrap() - 0.7).abs() < 1e-6);
+        assert_eq!(body["reasoning_effort"], "high");
+    }
+
+    #[test]
     fn decodes_text_and_tool_calls() {
         let raw: Value = json!({
             "model": "test",
@@ -764,6 +918,35 @@ mod tests {
         assert_eq!(
             parse_finish_reason(choice.finish_reason.as_deref()),
             FinishReason::ToolCalls
+        );
+    }
+
+    #[test]
+    fn parses_and_streams_reasoning_content() {
+        assert_eq!(
+            parse_reasoning_content(Some(json!("private thought"))).as_deref(),
+            Some("private thought")
+        );
+        let mut stream = StreamAccumulator::default();
+        let deltas = Mutex::new(Vec::new());
+        stream
+            .consume(
+                r#"{"choices":[{"index":0,"delta":{"reasoning_content":"think "}}]}"#,
+                &|delta| deltas.lock().unwrap().push(delta),
+            )
+            .unwrap();
+        stream
+            .consume(
+                r#"{"choices":[{"index":0,"delta":{"reasoning_content":"more"},"finish_reason":"stop"}]}"#,
+                &|delta| deltas.lock().unwrap().push(delta),
+            )
+            .unwrap();
+        let response = stream.finish("test");
+        assert_eq!(response.message.reasoning.as_deref(), Some("think more"));
+        assert!(
+            deltas.lock().unwrap().iter().any(|delta| {
+                matches!(delta, ModelDelta::Reasoning { text } if text == "think ")
+            })
         );
     }
 

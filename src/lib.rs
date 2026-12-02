@@ -82,7 +82,7 @@ pub use message::{
     CONTEXT_MESSAGE_NAME, ContentPart, FinishReason, Message, Role, ToolCall, Usage,
 };
 pub use model::{Model, ModelDelta, ModelRequest, ModelResponse, ToolChoice};
-pub use provider_config::{ProviderConfig, ProviderKind};
+pub use provider_config::{ProviderConfig, ProviderKind, ReasoningConfig};
 pub use session::{
     InMemorySessionStore, MeasuredContext, PendingCompaction, RunCheckpoint, RunPhase,
     SESSION_SCHEMA_VERSION, Session, SessionStore,

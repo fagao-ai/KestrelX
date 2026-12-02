@@ -44,6 +44,20 @@ impl std::fmt::Display for ProviderKind {
     }
 }
 
+/// Provider-neutral reasoning controls.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReasoningConfig {
+    /// Explicitly enable or disable reasoning.
+    pub enabled: Option<bool>,
+    /// Provider/model reasoning level, such as `low`, `high`, or `none`.
+    pub effort: Option<String>,
+    /// Provider reasoning summary preference, such as `auto`.
+    pub summary: Option<String>,
+    /// Provider-specific thinking budget in tokens.
+    pub budget_tokens: Option<u32>,
+}
+
 /// Serialized configuration for one built-in HTTP provider.
 ///
 /// Explicit values win over environment variables. API keys fall back to the
@@ -68,6 +82,16 @@ pub struct ProviderConfig {
     pub timeout_seconds: Option<u64>,
     /// Request streaming usage, currently used by Chat Completions.
     pub stream_usage: Option<bool>,
+    /// Nucleus sampling probability mass.
+    pub top_p: Option<f32>,
+    /// Shortcut for [`ReasoningConfig::effort`].
+    pub reasoning_effort: Option<String>,
+    /// Structured reasoning controls.
+    pub reasoning: Option<ReasoningConfig>,
+    /// Maximum retries for retryable HTTP failures.
+    pub max_retries: u32,
+    /// Optional HTTP proxy URL.
+    pub proxy_url: Option<String>,
     /// Additional HTTP headers. `extra_headers` is accepted as an alias.
     #[serde(alias = "extra_headers")]
     pub headers: BTreeMap<String, String>,
@@ -86,6 +110,11 @@ impl Default for ProviderConfig {
             context_window: None,
             timeout_seconds: None,
             stream_usage: None,
+            top_p: None,
+            reasoning_effort: None,
+            reasoning: None,
+            max_retries: 2,
+            proxy_url: None,
             headers: BTreeMap::new(),
             extra_body: BTreeMap::new(),
         }
@@ -104,6 +133,11 @@ impl std::fmt::Debug for ProviderConfig {
             .field("context_window", &self.context_window)
             .field("timeout_seconds", &self.timeout_seconds)
             .field("stream_usage", &self.stream_usage)
+            .field("top_p", &self.top_p)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("reasoning", &self.reasoning)
+            .field("max_retries", &self.max_retries)
+            .field("proxy_url", &self.proxy_url.as_ref().map(|_| "[REDACTED]"))
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
             .field("extra_body", &self.extra_body.keys().collect::<Vec<_>>())
             .finish()
@@ -153,6 +187,57 @@ impl ProviderConfig {
                 "timeout must be greater than zero".to_owned(),
             ));
         }
+        if self
+            .top_p
+            .is_some_and(|top_p| !top_p.is_finite() || !(0.0..=1.0).contains(&top_p))
+        {
+            return Err(Error::Configuration(
+                "top_p must be a finite number between 0 and 1".to_owned(),
+            ));
+        }
+        if self
+            .reasoning_effort
+            .as_ref()
+            .is_some_and(|effort| effort.trim().is_empty())
+        {
+            return Err(Error::Configuration(
+                "reasoning_effort must not be empty".to_owned(),
+            ));
+        }
+        if let Some(reasoning) = &self.reasoning {
+            if reasoning
+                .effort
+                .as_ref()
+                .is_some_and(|effort| effort.trim().is_empty())
+            {
+                return Err(Error::Configuration(
+                    "reasoning.effort must not be empty".to_owned(),
+                ));
+            }
+            if reasoning
+                .summary
+                .as_ref()
+                .is_some_and(|summary| summary.trim().is_empty())
+            {
+                return Err(Error::Configuration(
+                    "reasoning.summary must not be empty".to_owned(),
+                ));
+            }
+            if reasoning.budget_tokens == Some(0) {
+                return Err(Error::Configuration(
+                    "reasoning.budget_tokens must be greater than zero".to_owned(),
+                ));
+            }
+        }
+        if self
+            .proxy_url
+            .as_ref()
+            .is_some_and(|proxy| proxy.trim().is_empty())
+        {
+            return Err(Error::Configuration(
+                "proxy_url must not be empty".to_owned(),
+            ));
+        }
         if let Some(key) = self
             .extra_body
             .keys()
@@ -197,6 +282,19 @@ impl ProviderConfig {
         if let Some(stream_usage) = self.stream_usage {
             builder = builder.stream_usage(stream_usage);
         }
+        if let Some(top_p) = self.top_p {
+            builder = builder.top_p(top_p);
+        }
+        if let Some(reasoning_effort) = &self.reasoning_effort {
+            builder = builder.reasoning_effort(reasoning_effort.clone());
+        }
+        if let Some(reasoning) = &self.reasoning {
+            builder = builder.reasoning(reasoning.clone());
+        }
+        builder = builder.max_retries(self.max_retries);
+        if let Some(proxy_url) = &self.proxy_url {
+            builder = builder.proxy_url(proxy_url.clone());
+        }
         for (name, value) in &self.headers {
             builder = builder.header(name, value);
         }
@@ -225,6 +323,19 @@ impl ProviderConfig {
         }
         if let Some(seconds) = self.timeout_seconds {
             builder = builder.timeout(Duration::from_secs(seconds));
+        }
+        if let Some(top_p) = self.top_p {
+            builder = builder.top_p(top_p);
+        }
+        if let Some(reasoning_effort) = &self.reasoning_effort {
+            builder = builder.reasoning_effort(reasoning_effort.clone());
+        }
+        if let Some(reasoning) = &self.reasoning {
+            builder = builder.reasoning(reasoning.clone());
+        }
+        builder = builder.max_retries(self.max_retries);
+        if let Some(proxy_url) = &self.proxy_url {
+            builder = builder.proxy_url(proxy_url.clone());
         }
         for (name, value) in &self.headers {
             builder = builder.header(name, value);
@@ -258,6 +369,19 @@ impl ProviderConfig {
         if let Some(seconds) = self.timeout_seconds {
             builder = builder.timeout(Duration::from_secs(seconds));
         }
+        if let Some(top_p) = self.top_p {
+            builder = builder.top_p(top_p);
+        }
+        if let Some(reasoning_effort) = &self.reasoning_effort {
+            builder = builder.reasoning_effort(reasoning_effort.clone());
+        }
+        if let Some(reasoning) = &self.reasoning {
+            builder = builder.reasoning(reasoning.clone());
+        }
+        builder = builder.max_retries(self.max_retries);
+        if let Some(proxy_url) = &self.proxy_url {
+            builder = builder.proxy_url(proxy_url.clone());
+        }
         for (name, value) in &self.headers {
             builder = builder.header(name, value);
         }
@@ -289,6 +413,19 @@ impl ProviderConfig {
         }
         if let Some(seconds) = self.timeout_seconds {
             builder = builder.timeout(Duration::from_secs(seconds));
+        }
+        if let Some(top_p) = self.top_p {
+            builder = builder.top_p(top_p);
+        }
+        if let Some(reasoning_effort) = &self.reasoning_effort {
+            builder = builder.reasoning_effort(reasoning_effort.clone());
+        }
+        if let Some(reasoning) = &self.reasoning {
+            builder = builder.reasoning(reasoning.clone());
+        }
+        builder = builder.max_retries(self.max_retries);
+        if let Some(proxy_url) = &self.proxy_url {
+            builder = builder.proxy_url(proxy_url.clone());
         }
         for (name, value) in &self.headers {
             builder = builder.header(name, value);
@@ -384,6 +521,40 @@ mod tests {
         assert_eq!(config.headers["X-Test"], "yes");
         assert_eq!(config.extra_body["reasoning_effort"], "low");
         assert_eq!(config.extra_body["top_p"], 0.9);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn parses_formal_sampling_and_reasoning_options() {
+        let config: ProviderConfig = serde_json::from_str(
+            r#"{
+                "kind": "openai_chat",
+                "model": "test",
+                "top_p": 0.7,
+                "reasoning_effort": "high",
+                "reasoning": {
+                    "enabled": true,
+                    "effort": "xhigh",
+                    "summary": "auto",
+                    "budget_tokens": 4096
+                },
+                "max_retries": 3,
+                "proxy_url": "http://127.0.0.1:8080"
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.top_p, Some(0.7));
+        assert_eq!(config.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(
+            config
+                .reasoning
+                .as_ref()
+                .and_then(|reasoning| reasoning.effort.as_deref()),
+            Some("xhigh")
+        );
+        assert_eq!(config.max_retries, 3);
+        assert_eq!(config.proxy_url.as_deref(), Some("http://127.0.0.1:8080"));
         config.validate().unwrap();
     }
 

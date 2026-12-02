@@ -81,6 +81,9 @@ pub struct Message {
     /// Optional tool name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Optional provider reasoning / thinking text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
 }
 
 impl Message {
@@ -107,6 +110,7 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
+            reasoning: None,
         }
     }
 
@@ -123,6 +127,7 @@ impl Message {
             tool_calls,
             tool_call_id: None,
             name: None,
+            reasoning: None,
         }
     }
 
@@ -134,6 +139,7 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.into()),
             name: None,
+            reasoning: None,
         }
     }
 
@@ -141,6 +147,17 @@ impl Message {
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
         self
+    }
+
+    /// Sets optional provider reasoning / thinking text.
+    pub fn with_reasoning(mut self, reasoning: impl Into<String>) -> Self {
+        self.reasoning = Some(reasoning.into());
+        self
+    }
+
+    /// Returns provider reasoning text when present.
+    pub fn reasoning_text(&self) -> Option<&str> {
+        self.reasoning.as_deref()
     }
 
     /// Concatenates all text content in this message.
@@ -159,7 +176,12 @@ impl Message {
 
     /// Returns whether this message has no text and no tool calls.
     pub fn is_empty(&self) -> bool {
-        self.content.is_empty() && self.tool_calls.is_empty()
+        self.content.is_empty()
+            && self.tool_calls.is_empty()
+            && self
+                .reasoning
+                .as_ref()
+                .is_none_or(|reasoning| reasoning.is_empty())
     }
 
     /// Returns whether this message is a synthetic context marker.
@@ -174,6 +196,7 @@ impl Message {
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
+            reasoning: None,
         }
     }
 }

@@ -12,10 +12,11 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     ContentPart, Error, FinishReason, Message, Model, ModelDelta, ModelRequest, ModelResponse,
-    Result, Role, ToolSpec, Usage,
+    ReasoningConfig, Result, Role, ToolSpec, Usage,
     provider::{
-        build_http_client, ensure_success, insert_extra_headers, json_response, merge_extra_body,
-        model_error, parse_data_url, read_sse, validate_provider_config,
+        build_http_client, effective_reasoning_effort, ensure_success, insert_extra_headers,
+        json_response, merge_extra_body, model_error, parse_data_url, read_sse, send_with_retry,
+        validate_provider_config,
     },
 };
 
@@ -27,8 +28,13 @@ pub struct Gemini {
     client: Client,
     model: String,
     base_url: String,
+    headers: HeaderMap,
     context_window: Option<usize>,
     extra_body: BTreeMap<String, Value>,
+    top_p: Option<f32>,
+    reasoning_effort: Option<String>,
+    reasoning: Option<ReasoningConfig>,
+    max_retries: u32,
 }
 
 impl std::fmt::Debug for Gemini {
@@ -37,8 +43,20 @@ impl std::fmt::Debug for Gemini {
             .debug_struct("Gemini")
             .field("model", &self.model)
             .field("base_url", &self.base_url)
+            .field(
+                "header_names",
+                &self
+                    .headers
+                    .keys()
+                    .map(|name| name.as_str())
+                    .collect::<Vec<_>>(),
+            )
             .field("context_window", &self.context_window)
             .field("extra_body", &self.extra_body.keys().collect::<Vec<_>>())
+            .field("top_p", &self.top_p)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("reasoning", &self.reasoning)
+            .field("max_retries", &self.max_retries)
             .finish_non_exhaustive()
     }
 }
@@ -111,6 +129,32 @@ impl Gemini {
         if let Some(max_tokens) = request.max_tokens {
             generation.insert("maxOutputTokens".to_owned(), json!(max_tokens));
         }
+        if let Some(top_p) = self.top_p {
+            generation.insert("topP".to_owned(), json!(top_p));
+        }
+        let effort =
+            effective_reasoning_effort(self.reasoning_effort.as_deref(), self.reasoning.as_ref());
+        let enabled = self
+            .reasoning
+            .as_ref()
+            .and_then(|reasoning| reasoning.enabled);
+        let budget = self
+            .reasoning
+            .as_ref()
+            .and_then(|reasoning| reasoning.budget_tokens);
+        if enabled == Some(false) || effort.as_deref() == Some("none") {
+            generation.insert("thinkingConfig".to_owned(), json!({"thinkingBudget": 0}));
+        } else if let Some(budget) = budget {
+            generation.insert(
+                "thinkingConfig".to_owned(),
+                json!({"thinkingBudget": budget}),
+            );
+        } else if let Some(effort) = effort {
+            generation.insert(
+                "thinkingConfig".to_owned(),
+                json!({"thinkingLevel": effort}),
+            );
+        }
         if !generation.is_empty() {
             body.insert("generationConfig".to_owned(), Value::Object(generation));
         }
@@ -131,12 +175,13 @@ impl Model for Gemini {
 
     async fn complete(&self, request: ModelRequest) -> Result<ModelResponse> {
         let body = self.request_body(&request);
-        let response = self
+        let request = self
             .client
             .post(self.endpoint("generateContent"))
+            .headers(self.headers.clone())
             .json(&body)
-            .send()
-            .await?;
+            .build()?;
+        let response = send_with_retry(&self.client, request, self.max_retries).await?;
         let raw = json_response(response).await?;
         parse_response(&raw)
     }
@@ -147,15 +192,16 @@ impl Model for Gemini {
         on_delta: &(dyn Fn(ModelDelta) + Send + Sync),
     ) -> Result<ModelResponse> {
         let body = self.request_body(&request);
-        let response = self
+        let request = self
             .client
             .post(format!(
                 "{}?alt=sse",
                 self.endpoint("streamGenerateContent")
             ))
+            .headers(self.headers.clone())
             .json(&body)
-            .send()
-            .await?;
+            .build()?;
+        let response = send_with_retry(&self.client, request, self.max_retries).await?;
         let response = ensure_success(response).await?;
         let mut stream = GeminiStream::default();
         read_sse(response, |data| stream.consume(data, on_delta)).await?;
@@ -172,6 +218,12 @@ pub struct GeminiBuilder {
     timeout: Duration,
     headers: BTreeMap<String, String>,
     extra_body: BTreeMap<String, Value>,
+    top_p: Option<f32>,
+    reasoning_effort: Option<String>,
+    reasoning: Option<ReasoningConfig>,
+    http_client: Option<Client>,
+    proxy_url: Option<String>,
+    max_retries: u32,
 }
 
 impl GeminiBuilder {
@@ -184,6 +236,12 @@ impl GeminiBuilder {
             timeout: Duration::from_secs(120),
             headers: BTreeMap::new(),
             extra_body: BTreeMap::new(),
+            top_p: None,
+            reasoning_effort: None,
+            reasoning: None,
+            http_client: None,
+            proxy_url: None,
+            max_retries: 2,
         }
     }
 
@@ -223,6 +281,42 @@ impl GeminiBuilder {
         self
     }
 
+    /// Sets nucleus sampling.
+    pub fn top_p(mut self, top_p: f32) -> Self {
+        self.top_p = Some(top_p);
+        self
+    }
+
+    /// Sets a reasoning level.
+    pub fn reasoning_effort(mut self, effort: impl Into<String>) -> Self {
+        self.reasoning_effort = Some(effort.into());
+        self
+    }
+
+    /// Sets structured reasoning controls.
+    pub fn reasoning(mut self, reasoning: ReasoningConfig) -> Self {
+        self.reasoning = Some(reasoning);
+        self
+    }
+
+    /// Uses a caller-supplied HTTP client. Provider headers are still applied.
+    pub fn http_client(mut self, client: Client) -> Self {
+        self.http_client = Some(client);
+        self
+    }
+
+    /// Routes requests through an HTTP proxy.
+    pub fn proxy_url(mut self, proxy_url: impl Into<String>) -> Self {
+        self.proxy_url = Some(proxy_url.into());
+        self
+    }
+
+    /// Sets retries for retryable HTTP and connection failures.
+    pub fn max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
     /// Builds the provider.
     pub fn build(self) -> Result<Gemini> {
         validate_provider_config(&self.model, &self.base_url)?;
@@ -235,13 +329,22 @@ impl GeminiBuilder {
         }
         insert_extra_headers(&mut headers, self.headers)?;
 
-        let client = build_http_client(headers, self.timeout)?;
+        let client = if let Some(client) = self.http_client {
+            client
+        } else {
+            build_http_client(HeaderMap::new(), self.timeout, self.proxy_url.as_deref())?
+        };
         Ok(Gemini {
             client,
             model: self.model,
             base_url: self.base_url,
+            headers,
             context_window: self.context_window,
             extra_body: self.extra_body,
+            top_p: self.top_p,
+            reasoning_effort: self.reasoning_effort,
+            reasoning: self.reasoning,
+            max_retries: self.max_retries,
         })
     }
 }
@@ -254,6 +357,8 @@ impl std::fmt::Debug for GeminiBuilder {
             .field("base_url", &self.base_url)
             .field("context_window", &self.context_window)
             .field("timeout", &self.timeout)
+            .field("proxy_url", &self.proxy_url.as_ref().map(|_| "[REDACTED]"))
+            .field("max_retries", &self.max_retries)
             .finish_non_exhaustive()
     }
 }
@@ -415,7 +520,7 @@ fn parse_response(raw: &Value) -> Result<ModelResponse> {
         .and_then(Value::as_array)
         .and_then(|candidates| candidates.first())
         .ok_or_else(|| Error::InvalidModelResponse("Gemini returned no candidates".to_owned()))?;
-    let (text, tool_calls) = parse_parts(candidate);
+    let (text, reasoning, tool_calls) = parse_parts(candidate);
     Ok(ModelResponse {
         message: Message {
             role: Role::Assistant,
@@ -425,6 +530,7 @@ fn parse_response(raw: &Value) -> Result<ModelResponse> {
             tool_calls,
             tool_call_id: None,
             name: None,
+            reasoning: (!reasoning.is_empty()).then_some(reasoning),
         },
         finish_reason: parse_finish_reason(candidate, raw),
         usage: parse_usage(raw.get("usageMetadata")),
@@ -436,8 +542,9 @@ fn parse_response(raw: &Value) -> Result<ModelResponse> {
     })
 }
 
-fn parse_parts(candidate: &Value) -> (String, Vec<crate::ToolCall>) {
+fn parse_parts(candidate: &Value) -> (String, String, Vec<crate::ToolCall>) {
     let mut text = String::new();
+    let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
     let mut tool_call_ids = BTreeSet::new();
     for part in candidate
@@ -446,10 +553,12 @@ fn parse_parts(candidate: &Value) -> (String, Vec<crate::ToolCall>) {
         .into_iter()
         .flatten()
     {
-        if part.get("thought").and_then(Value::as_bool) != Some(true)
-            && let Some(value) = part.get("text").and_then(Value::as_str)
-        {
-            text.push_str(value);
+        if let Some(value) = part.get("text").and_then(Value::as_str) {
+            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                reasoning.push_str(value);
+            } else {
+                text.push_str(value);
+            }
         }
         if let Some(call) = part.get("functionCall") {
             let index = tool_calls.len();
@@ -472,7 +581,7 @@ fn parse_parts(candidate: &Value) -> (String, Vec<crate::ToolCall>) {
             });
         }
     }
-    (text, tool_calls)
+    (text, reasoning, tool_calls)
 }
 
 fn parse_finish_reason(candidate: &Value, raw: &Value) -> FinishReason {
@@ -571,6 +680,7 @@ fn unique_tool_call_id(
 #[derive(Default)]
 struct GeminiStream {
     text: String,
+    reasoning: String,
     tool_calls: Vec<crate::ToolCall>,
     tool_call_ids: BTreeSet<String>,
     finish_reason: Option<FinishReason>,
@@ -612,14 +722,20 @@ impl GeminiStream {
                 .and_then(Value::as_array)
             {
                 for part in parts {
-                    if part.get("thought").and_then(Value::as_bool) != Some(true)
-                        && let Some(text) = part.get("text").and_then(Value::as_str)
+                    if let Some(text) = part.get("text").and_then(Value::as_str)
                         && !text.is_empty()
                     {
-                        self.text.push_str(text);
-                        on_delta(ModelDelta::Text {
-                            text: text.to_owned(),
-                        });
+                        if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                            self.reasoning.push_str(text);
+                            on_delta(ModelDelta::Reasoning {
+                                text: text.to_owned(),
+                            });
+                        } else {
+                            self.text.push_str(text);
+                            on_delta(ModelDelta::Text {
+                                text: text.to_owned(),
+                            });
+                        }
                     }
                     if let Some(call) = part.get("functionCall") {
                         let index = self.tool_calls.len();
@@ -679,6 +795,7 @@ impl GeminiStream {
                 tool_calls: self.tool_calls,
                 tool_call_id: None,
                 name: None,
+                reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
             },
             finish_reason,
             usage: self.usage,
@@ -769,7 +886,36 @@ mod tests {
             .expect("temperature");
         assert!((temperature - 0.2).abs() < 1e-6);
         assert_eq!(body["generationConfig"]["maxOutputTokens"], 100);
-        assert_eq!(body["generationConfig"]["topP"], 0.8);
+        assert!((body["generationConfig"]["topP"].as_f64().unwrap() - 0.8).abs() < 1e-6);
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            0
+        );
+    }
+
+    #[test]
+    fn encodes_formal_top_p_and_reasoning_disable() {
+        let request = ModelRequest {
+            messages: vec![Message::user("hello")],
+            tools: Vec::new(),
+            tool_choice: crate::ToolChoice::Auto,
+            temperature: None,
+            max_tokens: None,
+        };
+        let provider = Gemini::builder("gemini-test")
+            .api_key("test")
+            .top_p(0.8)
+            .reasoning(ReasoningConfig {
+                enabled: Some(false),
+                effort: None,
+                summary: None,
+                budget_tokens: None,
+            })
+            .build()
+            .unwrap();
+
+        let body = provider.request_body(&request);
+        assert!((body["generationConfig"]["topP"].as_f64().unwrap() - 0.8).abs() < 1e-6);
         assert_eq!(
             body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
             0
@@ -840,10 +986,35 @@ mod tests {
     }
 
     #[test]
+    fn parses_gemini_thought_parts() {
+        let raw = json!({
+            "candidates": [{
+                "content": {"parts": [
+                    {"text": "private thought", "thought": true},
+                    {"text": "hello"}
+                ]},
+                "finishReason": "STOP"
+            }]
+        });
+        let response = parse_response(&raw).unwrap();
+        assert_eq!(
+            response.message.reasoning.as_deref(),
+            Some("private thought")
+        );
+        assert_eq!(response.message.text(), "hello");
+    }
+
+    #[test]
     fn assembles_gemini_stream() {
         let deltas = Mutex::new(Vec::new());
         let on_delta = |delta| deltas.lock().unwrap().push(delta);
         let mut stream = GeminiStream::default();
+        stream
+            .consume(
+                r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"thought","thought":true}]}}],"usageMetadata":{"promptTokenCount":8}}"#,
+                &on_delta,
+            )
+            .unwrap();
         stream
             .consume(
                 r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hel"}]}}],"usageMetadata":{"promptTokenCount":8}}"#,
@@ -858,13 +1029,14 @@ mod tests {
             .unwrap();
         let response = stream.finish("fallback").unwrap();
         assert_eq!(response.message.text(), "hello");
+        assert_eq!(response.message.reasoning.as_deref(), Some("thought"));
         assert_eq!(
             response.message.tool_calls[0].arguments,
             json!({ "text": "hi" })
         );
         assert_eq!(response.finish_reason, FinishReason::ToolCalls);
         assert_eq!(response.usage.output_tokens, 4);
-        assert_eq!(deltas.lock().unwrap().len(), 3);
+        assert_eq!(deltas.lock().unwrap().len(), 4);
     }
 
     #[test]
@@ -909,6 +1081,10 @@ mod tests {
 
         let response = parse_response(&raw).unwrap();
         assert!(response.message.text().is_empty());
+        assert_eq!(
+            response.message.reasoning.as_deref(),
+            Some("private reasoning")
+        );
         assert_eq!(response.message.tool_calls[0].id, "same");
         assert_eq!(response.message.tool_calls[1].id, "same_2");
         assert_eq!(response.finish_reason, FinishReason::ToolCalls);

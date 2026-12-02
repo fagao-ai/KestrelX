@@ -58,6 +58,14 @@
   "openai": {
     "model": "gpt-4.1-mini",
     "timeout_seconds": 60,
-    "stream_usage": true
+    "stream_usage": true,
+    "top_p": 0.8,
+    "reasoning_effort": "low",
+    "reasoning": {
+      "enabled": true,
+      "effort": "medium",
+      "summary": "auto"
+    },
+    "max_retries": 3
   }
 }

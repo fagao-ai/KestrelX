@@ -14,6 +14,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(kestrel.contract_version(), 2)
         capabilities = kestrel.capabilities()
         self.assertIn("streaming", capabilities)
+        self.assertIn("reasoning", capabilities)
         self.assertIn("mcp_http", capabilities)
         self.assertIn("openai_responses", capabilities)
         self.assertIn("anthropic", capabilities)

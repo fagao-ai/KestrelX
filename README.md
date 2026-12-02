@@ -423,6 +423,10 @@ let agent = Agent::builder(model)
 OpenAI 流式 usage 默认为开启；兼容服务不支持 `stream_options` 时，可对 provider 调用
 `.stream_usage(false)`。
 
+Provider 返回的 reasoning/thinking 文本会保存在 assistant message 的 `reasoning`
+字段；流式调用还会发出 `ModelDelta::Reasoning`。最终
+`AgentOutput.message.reasoning` 可读取，不会混入 `message.text()`。
+
 ## 可选能力
 
 | Feature | 默认 | 内容 |
@@ -581,12 +585,15 @@ cargo build -p kestrel-ffi --release
     "api_version": "optional; defaults to 2023-06-01",
     "context_window": 200000,
     "timeout_seconds": 120,
+    "top_p": 0.8,
+    "reasoning": {
+      "enabled": true,
+      "effort": "high",
+      "budget_tokens": 4096
+    },
+    "max_retries": 2,
     "extra_headers": {
       "X-Provider-Trace": "enabled"
-    },
-    "extra_body": {
-      "thinking": { "type": "disabled" },
-      "top_p": 0.8
     }
   }
 }
@@ -609,6 +616,12 @@ Go 和 Node 共享同一份配置契约。
   }
 }
 ```
+
+`top_p`、`reasoning_effort` 和 `reasoning` 是正式配置字段；
+`reasoning.enabled=false` 或 `reasoning_effort="none"` 会在支持的模型上关闭思考。
+Provider 适配层会映射到对应协议，模型不支持的 level 由 provider 返回错误。
+`max_retries` 控制 429/5xx 和连接失败的重试次数。Rust 调用方还可以用 provider
+builder 的 `http_client(client)` 注入自定义 `reqwest::Client`；`proxy_url` 可从配置启用代理。
 
 自定义模型通过 `kestrel_agent_new_with_model` 注册。callback 收到序列化的
 `ModelRequest`，返回序列化的 `ModelResponse`。需要 token 级输出时使用

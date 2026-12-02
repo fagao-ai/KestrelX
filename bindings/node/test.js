@@ -16,6 +16,7 @@ const {
 test('contract version and capabilities', () => {
   assert.equal(contractVersion(), 2);
   assert.ok(capabilities().includes('streaming'));
+  assert.ok(capabilities().includes('reasoning'));
   assert.ok(capabilities().includes('session_store'));
   assert.ok(capabilities().includes('memory_store'));
   assert.ok(capabilities().includes('mcp_http'));

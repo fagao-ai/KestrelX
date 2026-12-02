@@ -21,6 +21,12 @@
 - Support `extra_headers` (alias of `headers`) and recursive `extra_body`
   merging for every built-in provider; protocol fields such as `model`,
   `messages`, `input`, and `tools` remain protected.
+- Add formal `top_p`, `reasoning_effort`, and `reasoning` provider settings,
+  with provider-specific mappings and `none`/`disabled` support where allowed.
+- Preserve provider reasoning/thinking text on assistant messages and stream it
+  as `ModelDelta::Reasoning`.
+- Retry retryable provider HTTP failures with `max_retries`, support optional
+  proxy URLs, and allow Rust callers to inject a custom `reqwest::Client`.
 
 ### Breaking
 

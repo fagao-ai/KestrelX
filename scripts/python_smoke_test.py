@@ -19,7 +19,7 @@ def main() -> None:
     assert kestrel.__version__
     assert kestrel.contract_version() == 2
     capabilities = set(kestrel.capabilities())
-    assert {"openai_responses", "anthropic", "gemini"} <= capabilities
+    assert {"openai_responses", "anthropic", "gemini", "reasoning"} <= capabilities
 
     for kind in ("openai_chat", "openai_responses", "anthropic", "gemini"):
         with kestrel.Agent(
