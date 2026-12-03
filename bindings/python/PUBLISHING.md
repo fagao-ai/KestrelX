@@ -28,8 +28,8 @@ uploading. Then choose `testpypi`. After the package is verified there, either
 run it again with `pypi`, or publish a tag:
 
 ```bash
-git tag v0.0.2
-git push origin v0.0.2
+git tag v0.0.3
+git push origin v0.0.3
 ```
 
 Tag pushes and manual `pypi` runs publish to the production index. PyPI
