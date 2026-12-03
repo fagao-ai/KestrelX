@@ -32,6 +32,7 @@ pub struct OpenAiCompatible {
     endpoint: String,
     headers: HeaderMap,
     context_window: Option<usize>,
+    temperature: Option<f32>,
     include_stream_usage: bool,
     extra_body: BTreeMap<String, Value>,
     top_p: Option<f32>,
@@ -55,6 +56,7 @@ impl std::fmt::Debug for OpenAiCompatible {
                     .collect::<Vec<_>>(),
             )
             .field("context_window", &self.context_window)
+            .field("temperature", &self.temperature)
             .field("include_stream_usage", &self.include_stream_usage)
             .field("extra_body", &self.extra_body.keys().collect::<Vec<_>>())
             .field("top_p", &self.top_p)
@@ -110,7 +112,7 @@ impl OpenAiCompatible {
                 wire_tool_choice(&request.tool_choice),
             );
         }
-        if let Some(temperature) = request.temperature {
+        if let Some(temperature) = self.temperature {
             body.insert("temperature".to_owned(), json!(temperature));
         }
         if let Some(max_tokens) = request.max_tokens {
@@ -236,6 +238,7 @@ pub struct OpenAiCompatibleBuilder {
     context_window: Option<usize>,
     timeout: Duration,
     headers: BTreeMap<String, String>,
+    temperature: Option<f32>,
     include_stream_usage: bool,
     extra_body: BTreeMap<String, Value>,
     top_p: Option<f32>,
@@ -255,6 +258,7 @@ impl OpenAiCompatibleBuilder {
             context_window: None,
             timeout: Duration::from_secs(120),
             headers: BTreeMap::new(),
+            temperature: None,
             include_stream_usage: true,
             extra_body: BTreeMap::new(),
             top_p: None,
@@ -287,6 +291,12 @@ impl OpenAiCompatibleBuilder {
     /// Sets the per-request timeout.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Sets sampling temperature.
+    pub fn temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
         self
     }
 
@@ -370,6 +380,7 @@ impl OpenAiCompatibleBuilder {
             endpoint,
             headers,
             context_window: self.context_window,
+            temperature: self.temperature,
             include_stream_usage: self.include_stream_usage,
             extra_body: self.extra_body,
             top_p: self.top_p,
@@ -862,6 +873,7 @@ mod tests {
     #[test]
     fn encodes_formal_top_p_and_reasoning_options() {
         let provider = OpenAiCompatible::builder("test")
+            .temperature(0.3)
             .top_p(0.7)
             .reasoning_effort("high")
             .max_retries(3)
@@ -877,6 +889,7 @@ mod tests {
 
         let body = provider.request_body(&request, false);
 
+        assert!((body["temperature"].as_f64().unwrap() - 0.3).abs() < 1e-6);
         assert!((body["top_p"].as_f64().unwrap() - 0.7).abs() < 1e-6);
         assert_eq!(body["reasoning_effort"], "high");
     }

@@ -7,6 +7,7 @@
     "api_version": "2023-06-01",
     "context_window": 200000,
     "timeout_seconds": 120,
+    "temperature": 0.2,
     "top_p": 0.8,
     "reasoning_effort": "high",
     "reasoning": {

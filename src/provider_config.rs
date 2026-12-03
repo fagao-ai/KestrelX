@@ -82,6 +82,8 @@ pub struct ProviderConfig {
     pub timeout_seconds: Option<u64>,
     /// Request streaming usage, currently used by Chat Completions.
     pub stream_usage: Option<bool>,
+    /// Sampling temperature.
+    pub temperature: Option<f32>,
     /// Nucleus sampling probability mass.
     pub top_p: Option<f32>,
     /// Shortcut for [`ReasoningConfig::effort`].
@@ -110,6 +112,7 @@ impl Default for ProviderConfig {
             context_window: None,
             timeout_seconds: None,
             stream_usage: None,
+            temperature: None,
             top_p: None,
             reasoning_effort: None,
             reasoning: None,
@@ -133,6 +136,7 @@ impl std::fmt::Debug for ProviderConfig {
             .field("context_window", &self.context_window)
             .field("timeout_seconds", &self.timeout_seconds)
             .field("stream_usage", &self.stream_usage)
+            .field("temperature", &self.temperature)
             .field("top_p", &self.top_p)
             .field("reasoning_effort", &self.reasoning_effort)
             .field("reasoning", &self.reasoning)
@@ -193,6 +197,14 @@ impl ProviderConfig {
         {
             return Err(Error::Configuration(
                 "top_p must be a finite number between 0 and 1".to_owned(),
+            ));
+        }
+        if self
+            .temperature
+            .is_some_and(|temperature| !temperature.is_finite() || temperature < 0.0)
+        {
+            return Err(Error::Configuration(
+                "temperature must be a finite non-negative number".to_owned(),
             ));
         }
         if self
@@ -282,6 +294,9 @@ impl ProviderConfig {
         if let Some(stream_usage) = self.stream_usage {
             builder = builder.stream_usage(stream_usage);
         }
+        if let Some(temperature) = self.temperature {
+            builder = builder.temperature(temperature);
+        }
         if let Some(top_p) = self.top_p {
             builder = builder.top_p(top_p);
         }
@@ -323,6 +338,9 @@ impl ProviderConfig {
         }
         if let Some(seconds) = self.timeout_seconds {
             builder = builder.timeout(Duration::from_secs(seconds));
+        }
+        if let Some(temperature) = self.temperature {
+            builder = builder.temperature(temperature);
         }
         if let Some(top_p) = self.top_p {
             builder = builder.top_p(top_p);
@@ -369,6 +387,9 @@ impl ProviderConfig {
         if let Some(seconds) = self.timeout_seconds {
             builder = builder.timeout(Duration::from_secs(seconds));
         }
+        if let Some(temperature) = self.temperature {
+            builder = builder.temperature(temperature);
+        }
         if let Some(top_p) = self.top_p {
             builder = builder.top_p(top_p);
         }
@@ -413,6 +434,9 @@ impl ProviderConfig {
         }
         if let Some(seconds) = self.timeout_seconds {
             builder = builder.timeout(Duration::from_secs(seconds));
+        }
+        if let Some(temperature) = self.temperature {
+            builder = builder.temperature(temperature);
         }
         if let Some(top_p) = self.top_p {
             builder = builder.top_p(top_p);
@@ -530,6 +554,7 @@ mod tests {
             r#"{
                 "kind": "openai_chat",
                 "model": "test",
+                "temperature": 0.2,
                 "top_p": 0.7,
                 "reasoning_effort": "high",
                 "reasoning": {
@@ -544,6 +569,7 @@ mod tests {
         )
         .unwrap();
 
+        assert_eq!(config.temperature, Some(0.2));
         assert_eq!(config.top_p, Some(0.7));
         assert_eq!(config.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(

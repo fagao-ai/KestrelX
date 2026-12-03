@@ -585,6 +585,7 @@ cargo build -p kestrel-ffi --release
     "api_version": "optional; defaults to 2023-06-01",
     "context_window": 200000,
     "timeout_seconds": 120,
+    "temperature": 0.2,
     "top_p": 0.8,
     "reasoning": {
       "enabled": true,
@@ -619,6 +620,7 @@ Go 和 Node 共享同一份配置契约。
 
 `top_p`、`reasoning_effort` 和 `reasoning` 是正式配置字段；
 `reasoning.enabled=false` 或 `reasoning_effort="none"` 会在支持的模型上关闭思考。
+`temperature` 也位于 `provider` 下；顶层 `temperature` 不再接受。
 Provider 适配层会映射到对应协议，模型不支持的 level 由 provider 返回错误。
 `max_retries` 控制 429/5xx 和连接失败的重试次数。Rust 调用方还可以用 provider
 builder 的 `http_client(client)` 注入自定义 `reqwest::Client`；`proxy_url` 可从配置启用代理。

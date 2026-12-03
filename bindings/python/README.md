@@ -60,6 +60,7 @@ config = {
     "provider": {
         "kind": "openai_chat",
         "model": "deepseek/deepseek-flash",
+        "temperature": 0.2,
         "top_p": 0.8,
         "reasoning_effort": "high",
         "reasoning": {

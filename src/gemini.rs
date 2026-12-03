@@ -30,6 +30,7 @@ pub struct Gemini {
     base_url: String,
     headers: HeaderMap,
     context_window: Option<usize>,
+    temperature: Option<f32>,
     extra_body: BTreeMap<String, Value>,
     top_p: Option<f32>,
     reasoning_effort: Option<String>,
@@ -52,6 +53,7 @@ impl std::fmt::Debug for Gemini {
                     .collect::<Vec<_>>(),
             )
             .field("context_window", &self.context_window)
+            .field("temperature", &self.temperature)
             .field("extra_body", &self.extra_body.keys().collect::<Vec<_>>())
             .field("top_p", &self.top_p)
             .field("reasoning_effort", &self.reasoning_effort)
@@ -123,7 +125,7 @@ impl Gemini {
             );
         }
         let mut generation = Map::new();
-        if let Some(temperature) = request.temperature {
+        if let Some(temperature) = self.temperature {
             generation.insert("temperature".to_owned(), json!(temperature));
         }
         if let Some(max_tokens) = request.max_tokens {
@@ -217,6 +219,7 @@ pub struct GeminiBuilder {
     context_window: Option<usize>,
     timeout: Duration,
     headers: BTreeMap<String, String>,
+    temperature: Option<f32>,
     extra_body: BTreeMap<String, Value>,
     top_p: Option<f32>,
     reasoning_effort: Option<String>,
@@ -235,6 +238,7 @@ impl GeminiBuilder {
             context_window: None,
             timeout: Duration::from_secs(120),
             headers: BTreeMap::new(),
+            temperature: None,
             extra_body: BTreeMap::new(),
             top_p: None,
             reasoning_effort: None,
@@ -266,6 +270,12 @@ impl GeminiBuilder {
     /// Sets the per-request timeout.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Sets sampling temperature.
+    pub fn temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
         self
     }
 
@@ -340,6 +350,7 @@ impl GeminiBuilder {
             base_url: self.base_url,
             headers,
             context_window: self.context_window,
+            temperature: self.temperature,
             extra_body: self.extra_body,
             top_p: self.top_p,
             reasoning_effort: self.reasoning_effort,
@@ -870,6 +881,7 @@ mod tests {
         };
         let provider = Gemini::builder("gemini-test")
             .api_key("test")
+            .temperature(0.2)
             .extra_body(BTreeMap::from([(
                 "generationConfig".to_owned(),
                 json!({

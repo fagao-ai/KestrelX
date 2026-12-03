@@ -59,7 +59,6 @@ also be freed with `kestrel_string_free`.
   "prompt_sections": ["Prefer short answers."],
   "session_id": "user-42",
   "max_turns": 16,
-  "temperature": 0.2,
   "max_output_tokens": 2048,
   "context_window": 128000,
   "reserve_output_tokens": 4096,
@@ -120,6 +119,8 @@ also be freed with `kestrel_string_free`.
     "api_version": "optional; Anthropic only",
     "context_window": 128000,
     "timeout_seconds": 120,
+    "temperature": 0.2,
+    "top_p": 0.8,
     "headers": {}
   }
 }

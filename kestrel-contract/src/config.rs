@@ -22,8 +22,6 @@ pub struct AgentConfig {
     pub session_id: Option<String>,
     /// Maximum model turns in one run.
     pub max_turns: usize,
-    /// Sampling temperature.
-    pub temperature: Option<f32>,
     /// Maximum output tokens per call.
     pub max_output_tokens: Option<u32>,
     /// Model context window.
@@ -74,7 +72,6 @@ impl Default for AgentConfig {
             prompt_sections: Vec::new(),
             session_id: None,
             max_turns: 16,
-            temperature: None,
             max_output_tokens: None,
             context_window: None,
             reserve_output_tokens: 4_096,
@@ -199,7 +196,6 @@ impl AgentConfig {
     pub fn core_config(&self) -> kestrel::AgentConfig {
         let mut config = kestrel::AgentConfig {
             max_turns: self.max_turns,
-            temperature: self.temperature,
             max_output_tokens: self.max_output_tokens,
             context_window: self.context_window,
             reserve_output_tokens: self.reserve_output_tokens,
@@ -241,6 +237,7 @@ impl AgentConfig {
             context_window: self.openai.context_window,
             timeout_seconds: self.openai.timeout_seconds,
             stream_usage: self.openai.stream_usage,
+            temperature: self.openai.temperature,
             top_p: self.openai.top_p,
             reasoning_effort: self.openai.reasoning_effort.clone(),
             reasoning: self.openai.reasoning.clone(),
@@ -312,11 +309,6 @@ impl AgentConfig {
         }
         if self.max_tool_output_chars == Some(0) {
             return Err(invalid("max_tool_output_chars must be greater than zero"));
-        }
-        if let Some(temperature) = self.temperature
-            && (!temperature.is_finite() || temperature < 0.0)
-        {
-            return Err(invalid("temperature must be a finite non-negative number"));
         }
         if self
             .session_id
@@ -421,6 +413,8 @@ pub struct OpenAiSettings {
     pub timeout_seconds: Option<u64>,
     /// Request usage in streamed responses.
     pub stream_usage: Option<bool>,
+    /// Sampling temperature.
+    pub temperature: Option<f32>,
     /// Nucleus sampling probability mass.
     pub top_p: Option<f32>,
     /// Shortcut for reasoning effort.
@@ -447,6 +441,7 @@ impl Default for OpenAiSettings {
             context_window: None,
             timeout_seconds: None,
             stream_usage: None,
+            temperature: None,
             top_p: None,
             reasoning_effort: None,
             reasoning: None,
@@ -669,6 +664,7 @@ mod tests {
         config.validate(false, &all_capabilities()).unwrap();
         let provider = config.provider_config();
         assert_eq!(provider.kind, ProviderKind::Anthropic);
+        assert_eq!(provider.temperature, Some(0.2));
         assert_eq!(provider.top_p, Some(0.8));
         assert_eq!(provider.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(provider.max_retries, 3);
@@ -713,6 +709,15 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn rejects_top_level_temperature() {
+        let error = AgentConfig::parse_json(
+            r#"{"schema_version":2,"temperature":0.2,"openai":{"model":"x"}}"#,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown field `temperature`"));
     }
 
     #[test]

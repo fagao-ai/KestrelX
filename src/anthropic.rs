@@ -32,6 +32,7 @@ pub struct Anthropic {
     endpoint: String,
     headers: HeaderMap,
     context_window: Option<usize>,
+    temperature: Option<f32>,
     default_max_tokens: u32,
     extra_body: BTreeMap<String, Value>,
     top_p: Option<f32>,
@@ -55,6 +56,7 @@ impl std::fmt::Debug for Anthropic {
                     .collect::<Vec<_>>(),
             )
             .field("context_window", &self.context_window)
+            .field("temperature", &self.temperature)
             .field("default_max_tokens", &self.default_max_tokens)
             .field("extra_body", &self.extra_body.keys().collect::<Vec<_>>())
             .field("top_p", &self.top_p)
@@ -111,7 +113,7 @@ impl Anthropic {
                 wire_tool_choice(&request.tool_choice),
             );
         }
-        if let Some(temperature) = request.temperature {
+        if let Some(temperature) = self.temperature {
             body.insert("temperature".to_owned(), json!(temperature));
         }
         if let Some(top_p) = self.top_p {
@@ -194,6 +196,7 @@ pub struct AnthropicBuilder {
     context_window: Option<usize>,
     timeout: Duration,
     headers: BTreeMap<String, String>,
+    temperature: Option<f32>,
     default_max_tokens: u32,
     extra_body: BTreeMap<String, Value>,
     top_p: Option<f32>,
@@ -214,6 +217,7 @@ impl AnthropicBuilder {
             context_window: None,
             timeout: Duration::from_secs(120),
             headers: BTreeMap::new(),
+            temperature: None,
             default_max_tokens: DEFAULT_MAX_TOKENS,
             extra_body: BTreeMap::new(),
             top_p: None,
@@ -258,6 +262,12 @@ impl AnthropicBuilder {
     /// Sets the per-request timeout.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Sets sampling temperature.
+    pub fn temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
         self
     }
 
@@ -340,6 +350,7 @@ impl AnthropicBuilder {
             endpoint,
             headers,
             context_window: self.context_window,
+            temperature: self.temperature,
             default_max_tokens: self.default_max_tokens,
             extra_body: self.extra_body,
             top_p: self.top_p,

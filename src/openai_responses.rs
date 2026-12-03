@@ -28,6 +28,7 @@ pub struct OpenAiResponses {
     endpoint: String,
     headers: HeaderMap,
     context_window: Option<usize>,
+    temperature: Option<f32>,
     extra_body: BTreeMap<String, Value>,
     top_p: Option<f32>,
     reasoning_effort: Option<String>,
@@ -50,6 +51,7 @@ impl std::fmt::Debug for OpenAiResponses {
                     .collect::<Vec<_>>(),
             )
             .field("context_window", &self.context_window)
+            .field("temperature", &self.temperature)
             .field("extra_body", &self.extra_body.keys().collect::<Vec<_>>())
             .field("top_p", &self.top_p)
             .field("reasoning_effort", &self.reasoning_effort)
@@ -82,6 +84,7 @@ impl OpenAiResponses {
         model: &str,
         stream: bool,
         extra_body: &BTreeMap<String, Value>,
+        temperature: Option<f32>,
         top_p: Option<f32>,
         reasoning_effort: Option<&str>,
         reasoning: Option<&ReasoningConfig>,
@@ -108,7 +111,7 @@ impl OpenAiResponses {
                 wire_tool_choice(&request.tool_choice),
             );
         }
-        if let Some(temperature) = request.temperature {
+        if let Some(temperature) = temperature {
             body.insert("temperature".to_owned(), json!(temperature));
         }
         if let Some(max_tokens) = request.max_tokens {
@@ -153,6 +156,7 @@ impl Model for OpenAiResponses {
             &self.model,
             false,
             &self.extra_body,
+            self.temperature,
             self.top_p,
             self.reasoning_effort.as_deref(),
             self.reasoning.as_ref(),
@@ -178,6 +182,7 @@ impl Model for OpenAiResponses {
             &self.model,
             true,
             &self.extra_body,
+            self.temperature,
             self.top_p,
             self.reasoning_effort.as_deref(),
             self.reasoning.as_ref(),
@@ -205,6 +210,7 @@ pub struct OpenAiResponsesBuilder {
     context_window: Option<usize>,
     timeout: Duration,
     headers: BTreeMap<String, String>,
+    temperature: Option<f32>,
     extra_body: BTreeMap<String, Value>,
     top_p: Option<f32>,
     reasoning_effort: Option<String>,
@@ -223,6 +229,7 @@ impl OpenAiResponsesBuilder {
             context_window: None,
             timeout: Duration::from_secs(120),
             headers: BTreeMap::new(),
+            temperature: None,
             extra_body: BTreeMap::new(),
             top_p: None,
             reasoning_effort: None,
@@ -254,6 +261,12 @@ impl OpenAiResponsesBuilder {
     /// Sets the per-request timeout.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Sets sampling temperature.
+    pub fn temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
         self
     }
 
@@ -329,6 +342,7 @@ impl OpenAiResponsesBuilder {
             endpoint,
             headers,
             context_window: self.context_window,
+            temperature: self.temperature,
             extra_body: self.extra_body,
             top_p: self.top_p,
             reasoning_effort: self.reasoning_effort,
@@ -898,6 +912,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(body["instructions"], "Be concise.");
         assert_eq!(body["store"], false);
@@ -930,6 +945,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         assert_eq!(body["reasoning"]["effort"], "low");
@@ -957,6 +973,7 @@ mod tests {
             "test-model",
             false,
             &BTreeMap::new(),
+            None,
             Some(0.6),
             None,
             Some(&reasoning),
@@ -984,6 +1001,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(body["max_output_tokens"], 16);
 
@@ -993,6 +1011,7 @@ mod tests {
             "test-model",
             false,
             &BTreeMap::new(),
+            None,
             None,
             None,
             None,
